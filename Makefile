@@ -1,4 +1,4 @@
-VERSION := 0.0.5
+VERSION := 0.0.6
 LDFLAGS_COMMON := -s -w -X github.com/buntatoes/cinderboot/internal/version.Version=$(VERSION)
 
 .PHONY: test vet build-linux build-windows package clean
@@ -25,7 +25,7 @@ package: build-linux build-windows
 	cp packaging/linux/cinderboot.desktop dist/cinderboot-linux-x86_64/
 	cp packaging/linux/com.buntatoes.cinderboot.policy dist/cinderboot-linux-x86_64/
 	cp assets/icon.png assets/icon.svg dist/cinderboot-linux-x86_64/assets/
-	tar -C dist -czf dist/cinderboot-linux-x86_64.tar.gz cinderboot-linux-x86_64
+	tar --owner=0 --group=0 --numeric-owner -C dist -czf dist/cinderboot-linux-x86_64.tar.gz cinderboot-linux-x86_64
 	rm -rf dist/cinderboot-linux-x86_64
 
 clean:
