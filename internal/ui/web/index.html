@@ -381,7 +381,7 @@ function getAllSelectedImages() {
 
 function renderMultiList() {
   const box = $("multiList");
-  box.innerHTML = "";
+  box.replaceChildren();
   if (extraImages.length === 0) {
     box.className = "iso-list";
     return;
@@ -393,7 +393,13 @@ function renderMultiList() {
     const row = document.createElement("div");
     row.className = "iso-item";
     const left = document.createElement("div");
-    left.innerHTML = "<strong>" + (idx + 2) + ". " + item.file_name + "</strong><div class='meta'>" + item.summary + " (" + item.size_human + ")</div>";
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = (idx + 2) + ". " + item.file_name;
+    const metaEl = document.createElement("div");
+    metaEl.className = "meta";
+    metaEl.textContent = item.summary + " (" + item.size_human + ")";
+    left.appendChild(titleEl);
+    left.appendChild(metaEl);
     const rm = document.createElement("button");
     rm.type = "button";
     rm.textContent = "Remove";
@@ -442,7 +448,7 @@ async function refreshDrives() {
     const inc = $("includeFixed").checked ? "1" : "0";
     drives = await api("GET", "/api/drives?include_fixed=" + inc);
     const sel = $("driveSelect");
-    sel.innerHTML = "";
+    sel.replaceChildren();
     if (!drives || drives.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
