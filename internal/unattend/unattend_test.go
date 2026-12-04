@@ -36,3 +36,19 @@ func TestGenerateAutoUnattend(t *testing.T) {
 		}
 	}
 }
+
+func TestUnattendUsernameSanitizationEdgeCases(t *testing.T) {
+	// Symbol-only username must not emit an empty <unattend> XML.
+	if out, err := Generate(Options{LocalUsername: "!!!@@@###"}); err != nil || out != nil {
+		t.Fatalf("expected nil output for symbol-only username, got len=%d err=%v", len(out), err)
+	}
+
+	// Multi-byte UTF-8 characters + >20 chars must produce valid XML without mid-rune corruption.
+	out, err := Generate(Options{LocalUsername: "ééééééééééAdmin_User_1234567890"})
+	if err != nil {
+		t.Fatalf("Generate failed for UTF-8 username: %v", err)
+	}
+	if !strings.Contains(string(out), "<Name>Admin_User_123456789</Name>") {
+		t.Fatalf("unexpected sanitized username in XML:\n%s", string(out))
+	}
+}

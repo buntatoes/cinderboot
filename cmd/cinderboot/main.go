@@ -343,8 +343,9 @@ func runWorker(args []string) {
 		}()
 	}
 
-	// Also watch stdin EOF when launched over a pipe (Linux pkexec/sudo).
-	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) == 0 {
+	// Only arm the stdin EOF tripwire when stdin is an actual pipe (Linux pkexec/sudo);
+	// /dev/null and Windows NUL return instant EOF and would otherwise murder the worker in its crib.
+	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeNamedPipe) != 0 {
 		go func() {
 			var b [1]byte
 			_, _ = os.Stdin.Read(b[:])

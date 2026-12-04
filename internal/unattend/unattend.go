@@ -4,7 +4,9 @@ package unattend
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -19,7 +21,7 @@ type Options struct {
 
 // Enabled reports whether any Windows customization option is active.
 func (o Options) Enabled() bool {
-	return o.BypassRequirements || o.BypassMSA || o.DisableBitLocker || o.SkipPrivacy || strings.TrimSpace(o.LocalUsername) != ""
+	return o.BypassRequirements || o.BypassMSA || o.DisableBitLocker || o.SkipPrivacy || sanitizeLocalUsername(o.LocalUsername) != ""
 }
 
 // Generate produces a valid Microsoft Windows Setup autounattend.xml document.
@@ -130,7 +132,7 @@ func Generate(o Options) ([]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(out))
 	for {
 		if _, err := dec.Token(); err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return nil, fmt.Errorf("generated invalid autounattend.xml: %w", err)
@@ -146,14 +148,15 @@ func escapeXML(s string) string {
 }
 
 func sanitizeLocalUsername(s string) string {
+	// Filter valid ASCII characters before capping at 20 so multi-byte UTF-8 names don't get guillotined mid-rune.
 	s = strings.TrimSpace(s)
-	if len(s) > 20 {
-		s = s[:20]
-	}
 	var b strings.Builder
 	for _, r := range s {
 		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == ' ' {
 			b.WriteRune(r)
+			if b.Len() >= 20 {
+				break
+			}
 		}
 	}
 	return strings.TrimSpace(b.String())

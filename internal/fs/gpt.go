@@ -468,8 +468,11 @@ func writeAt(w io.WriteSeeker, offset int64, data []byte) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		if _, err := w.Seek(offset, io.SeekStart); err != nil {
 			lastErr = err
-		} else if _, err := w.Write(data); err != nil {
+		} else if n, err := w.Write(data); err != nil {
 			lastErr = err
+		} else if n != len(data) {
+			// A short write with err == nil is a half-baked partition table lying straight to our face; retry it.
+			lastErr = io.ErrShortWrite
 		} else {
 			return nil
 		}

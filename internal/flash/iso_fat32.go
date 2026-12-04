@@ -166,7 +166,11 @@ func WriteISOFAT32(
 				pr, pw := io.Pipe()
 				errCh := make(chan error, 1)
 				go func() {
-					errCh <- pw.CloseWithError(stream(pw))
+					// io.PipeWriter.CloseWithError always returns nil like a bureaucrat rubber-stamping a dumpster fire;
+					// capture the actual WIM stream error before closing so failures don't vanish into the void.
+					err := stream(pw)
+					_ = pw.CloseWithError(err)
+					errCh <- err
 				}()
 
 				wErr := fw.WriteFileCtx(ctx, destRel, pr, exactSize, func(n int) {

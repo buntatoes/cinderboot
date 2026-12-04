@@ -335,17 +335,22 @@ func decodeShortName(raw []byte) string {
 
 func decodeLFNChunk(rec []byte) string {
 	var u16 []uint16
-	readSlots := func(start, count int) {
+	readSlots := func(start, count int) bool {
 		for i := 0; i < count; i++ {
 			v := binary.LittleEndian.Uint16(rec[start+i*2 : start+i*2+2])
 			if v == 0x0000 || v == 0xFFFF {
-				return
+				return true
 			}
 			u16 = append(u16, v)
 		}
+		return false
 	}
-	readSlots(1, 5)
-	readSlots(14, 6)
-	readSlots(28, 2)
+	// Bail out across all three VFAT slot ranges the instant we hit NUL/0xFFFF,
+	// otherwise junk bytes lurking in later slots get stapled onto the filename like raccoon contraband.
+	if !readSlots(1, 5) {
+		if !readSlots(14, 6) {
+			readSlots(28, 2)
+		}
+	}
 	return string(utf16.Decode(u16))
 }

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,6 +91,21 @@ func RunFlash(ctx context.Context, spec flash.JobSpec, sink flash.ProgressSink) 
 		}
 	}()
 
+	// Drain stderr concurrently so a chatty pkexec/worker can't clog the 64 KiB pipe and deadlock both processes into an awkward staring contest.
+	var stderrBuf strings.Builder
+	var stderrWg sync.WaitGroup
+	stderrWg.Add(1)
+	go func() {
+		defer stderrWg.Done()
+		errSc := bufio.NewScanner(stderr)
+		for errSc.Scan() {
+			if stderrBuf.Len() > 0 {
+				stderrBuf.WriteByte('\n')
+			}
+			stderrBuf.WriteString(errSc.Text())
+		}
+	}()
+
 	var workerErrMsg string
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -105,14 +122,8 @@ func RunFlash(ctx context.Context, spec flash.JobSpec, sink flash.ProgressSink) 
 		}
 	}
 
-	var stderrText string
-	errSc := bufio.NewScanner(stderr)
-	for errSc.Scan() {
-		if stderrText != "" {
-			stderrText += "\n"
-		}
-		stderrText += errSc.Text()
-	}
+	stderrWg.Wait()
+	stderrText := stderrBuf.String()
 
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {

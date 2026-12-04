@@ -2,6 +2,7 @@
 package flash
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -391,7 +392,7 @@ func installHostEFI(ctx context.Context, fw *fs.FAT32Writer, bundle image.EFIBun
 		} else if baseLower == "grubx64.efi" {
 			grubBytes = bundle.Files[k]
 		}
-		if err := fw.WriteFileCtx(ctx, "EFI/BOOT/"+destName, strings.NewReader(string(bundle.Files[k])), uint64(len(bundle.Files[k])), nil); err != nil {
+		if err := fw.WriteFileCtx(ctx, "EFI/BOOT/"+destName, bytes.NewReader(bundle.Files[k]), uint64(len(bundle.Files[k])), nil); err != nil {
 			return err
 		}
 	}

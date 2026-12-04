@@ -292,13 +292,17 @@ func (u *UDFReader) parseShortADs(adData []byte, depth int) ([]udfExtent, error)
 				length: int64(extLen),
 			})
 		case 3: // Next extent of allocation descriptors (Tag 258)
+			if extLen > 4*1024*1024 {
+				return nil, fmt.Errorf("UDF allocation extent too large: %d", extLen)
+			}
 			nextBuf := make([]byte, extLen)
 			if _, err := u.r.ReadAt(nextBuf, u.partByteOffset(lbn)); err != nil {
 				return nil, err
 			}
 			if len(nextBuf) >= 24 && binary.LittleEndian.Uint16(nextBuf[0:2]) == 258 {
 				nextLen := binary.LittleEndian.Uint32(nextBuf[20:24])
-				if int(24+nextLen) <= len(nextBuf) {
+				// Widen to uint64 before adding 24 so a hostile 0xFFFFFFFF nextLen can't wrap around and detonate the slice bounds.
+				if uint64(24)+uint64(nextLen) <= uint64(len(nextBuf)) {
 					more, err := u.parseShortADs(nextBuf[24:24+nextLen], depth+1)
 					if err != nil {
 						return nil, err
@@ -331,13 +335,16 @@ func (u *UDFReader) parseLongADs(adData []byte, depth int) ([]udfExtent, error) 
 				length: int64(extLen),
 			})
 		case 3:
+			if extLen > 4*1024*1024 {
+				return nil, fmt.Errorf("UDF long allocation extent too large: %d", extLen)
+			}
 			nextBuf := make([]byte, extLen)
 			if _, err := u.r.ReadAt(nextBuf, u.partByteOffset(lbn)); err != nil {
 				return nil, err
 			}
 			if len(nextBuf) >= 24 && binary.LittleEndian.Uint16(nextBuf[0:2]) == 258 {
 				nextLen := binary.LittleEndian.Uint32(nextBuf[20:24])
-				if int(24+nextLen) <= len(nextBuf) {
+				if uint64(24)+uint64(nextLen) <= uint64(len(nextBuf)) {
 					more, err := u.parseLongADs(nextBuf[24:24+nextLen], depth+1)
 					if err != nil {
 						return nil, err
@@ -366,6 +373,9 @@ func (u *UDFReader) walkDir(icb udfLongAD, prefix string, depth int) error {
 	if inline != nil {
 		dirBytes = inline
 	} else {
+		if infoLen > 64*1024*1024 {
+			return fmt.Errorf("UDF directory %q exceeds size limit (%d bytes)", prefix, infoLen)
+		}
 		dirBytes = make([]byte, infoLen)
 		er := &extentReader{r: u.r, extents: extents, remaining: int64(infoLen)}
 		if _, err := io.ReadFull(er, dirBytes); err != nil {

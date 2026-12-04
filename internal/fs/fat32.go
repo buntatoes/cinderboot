@@ -2,6 +2,7 @@
 package fs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -148,28 +149,31 @@ func FormatFAT32(w io.ReadWriteSeeker, partOffset int64, partSize uint64, sector
 }
 
 // MkdirAll creates a directory path (e.g., "efi/boot" or "sources") inside the FAT32 volume.
+// FAT32 is case-insensitive as hell, so directory map keys are lowercased while preserving on-disk casing
+// to keep "EFI/BOOT" and "efi/boot" from spawning cursed EFI~1 doppelganger folders.
 func (f *FAT32Writer) MkdirAll(relPath string) error {
 	clean := cleanFATPath(relPath)
 	if clean == "" {
 		return nil
 	}
-	if _, ok := f.dirs[clean]; ok {
+	if _, ok := f.dirs[strings.ToLower(clean)]; ok {
 		return nil
 	}
 
 	parts := strings.Split(clean, "/")
-	cur := ""
+	curKey := ""
 	for _, seg := range parts {
-		parent := cur
-		if cur == "" {
-			cur = seg
+		parentKey := curKey
+		segKey := strings.ToLower(seg)
+		if curKey == "" {
+			curKey = segKey
 		} else {
-			cur = cur + "/" + seg
+			curKey = curKey + "/" + segKey
 		}
-		if _, exists := f.dirs[cur]; exists {
+		if _, exists := f.dirs[curKey]; exists {
 			continue
 		}
-		parentDir := f.dirs[parent]
+		parentDir := f.dirs[parentKey]
 		clus, err := f.allocCluster()
 		if err != nil {
 			return err
@@ -179,7 +183,7 @@ func (f *FAT32Writer) MkdirAll(relPath string) error {
 		dirBuf := make([]byte, f.clusterBytes)
 		dDate, dTime := dosDateTime(time.Now())
 		parentClus := parentDir.clusters[0]
-		if parent == "" {
+		if parentKey == "" {
 			parentClus = 0 // FAT32 spec: ".." pointing to root uses cluster 0
 		}
 		writeDotEntry(dirBuf[0:32], ".", clus, dDate, dTime)
@@ -188,7 +192,7 @@ func (f *FAT32Writer) MkdirAll(relPath string) error {
 		if err := f.addDirEntry(parentDir, seg, fat32AttrDir, clus, 0); err != nil {
 			return err
 		}
-		f.dirs[cur] = &fatDirState{
+		f.dirs[curKey] = &fatDirState{
 			clusters:    []uint32{clus},
 			data:        dirBuf,
 			usedEntries: 2,
@@ -234,7 +238,7 @@ func (f *FAT32Writer) WriteFileCtx(ctx context.Context, relPath string, r io.Rea
 			return err
 		}
 	}
-	parentDir := f.dirs[parentPath]
+	parentDir := f.dirs[strings.ToLower(parentPath)]
 
 	var firstClus uint32
 	if size > 0 {
@@ -296,7 +300,7 @@ func (f *FAT32Writer) WriteFileCtx(ctx context.Context, relPath string, r io.Rea
 
 // WriteBytes writes a small in-memory byte slice to relPath.
 func (f *FAT32Writer) WriteBytes(relPath string, data []byte) error {
-	return f.WriteFile(relPath, strings.NewReader(string(data)), uint64(len(data)), nil)
+	return f.WriteFile(relPath, bytes.NewReader(data), uint64(len(data)), nil)
 }
 
 // Close flushes all directory clusters, FAT1, FAT2, FSInfo, Boot Sector, and Backup Boot Sector.

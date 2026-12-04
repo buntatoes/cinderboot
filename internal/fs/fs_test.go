@@ -4,9 +4,12 @@ package fs
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -286,5 +289,100 @@ func TestWipeAndRelocateUbuntuStyleGPT(t *testing.T) {
 	}
 	if relocated2 {
 		t.Fatalf("expected second RelocateBackupGPT to be a no-op")
+	}
+}
+
+func TestFAT32CaseInsensitiveDirectories(t *testing.T) {
+	const diskSize uint64 = 64 * 1024 * 1024
+	imgPath := filepath.Join(t.TempDir(), "fat32_ci.img")
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(int64(diskSize)); err != nil {
+		t.Fatal(err)
+	}
+
+	partOff, partSize, err := WriteSinglePartitionGPT(f, diskSize, 512, GPTTypeEFI, "ESP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw, err := FormatFAT32(f, int64(partOff), partSize, 512, "ESP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.WriteBytes("EFI/BOOT/BOOTX64.EFI", []byte("boot-binary")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.WriteBytes("efi/boot/grub.cfg", []byte("set timeout=5\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sr := io.NewSectionReader(f, int64(partOff), int64(partSize))
+	fr, err := OpenFATReader(sr, int64(partSize))
+	if err != nil {
+		t.Fatalf("OpenFATReader failed: %v", err)
+	}
+	files, err := fr.ReadAllFiles(1024 * 1024)
+	if err != nil {
+		t.Fatalf("ReadAllFiles failed: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files under unified EFI/BOOT dir, got %d: %v", len(files), files)
+	}
+	var dirs []string
+	for p := range files {
+		dirs = append(dirs, filepath.Dir(p))
+		if strings.Contains(p, "~1") {
+			t.Fatalf("unexpected duplicate SFN directory created: %q", p)
+		}
+	}
+	if dirs[0] != dirs[1] {
+		t.Fatalf("expected both files in same directory, got %q and %q", dirs[0], dirs[1])
+	}
+}
+
+func TestDecodeLFNChunkStopsAtNulAcrossSlotGroups(t *testing.T) {
+	var rec [32]byte
+	// Slots 1..5: 'a', 'b', 0x0000, 0xFFFF, 0xFFFF
+	binary.LittleEndian.PutUint16(rec[1:3], 'a')
+	binary.LittleEndian.PutUint16(rec[3:5], 'b')
+	binary.LittleEndian.PutUint16(rec[5:7], 0x0000)
+	binary.LittleEndian.PutUint16(rec[7:9], 0xFFFF)
+	binary.LittleEndian.PutUint16(rec[9:11], 0xFFFF)
+	// Non-0xFFFF trailing noise in slots 6..11 (offsets 14..25)
+	binary.LittleEndian.PutUint16(rec[14:16], 'Z')
+	binary.LittleEndian.PutUint16(rec[28:30], 'Q')
+
+	if got := decodeLFNChunk(rec[:]); got != "ab" {
+		t.Fatalf("decodeLFNChunk = %q, want %q", got, "ab")
+	}
+}
+
+type shortWriteSeeker struct {
+	calls int
+}
+
+func (s *shortWriteSeeker) Seek(offset int64, whence int) (int64, error) { return offset, nil }
+func (s *shortWriteSeeker) Write(p []byte) (int, error) {
+	s.calls++
+	if len(p) > 1 {
+		return len(p) - 1, nil
+	}
+	return 0, nil
+}
+
+func TestWriteAtDetectsShortWrite(t *testing.T) {
+	sw := &shortWriteSeeker{}
+	err := writeAt(sw, 0, []byte("hello"))
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected io.ErrShortWrite, got %v", err)
+	}
+	if sw.calls != 3 {
+		t.Fatalf("expected 3 retry attempts, got %d", sw.calls)
 	}
 }

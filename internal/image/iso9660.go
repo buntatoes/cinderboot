@@ -215,8 +215,15 @@ func (i *ISO9660Reader) walkDir(lba, size uint32, prefix string, depth int) erro
 	if depth > 64 || size == 0 {
 		return nil
 	}
+	if size > 64*1024*1024 {
+		return fmt.Errorf("ISO9660 directory %q exceeds size limit (%d bytes)", prefix, size)
+	}
+	dirOff := int64(lba) * isoSectorSize
+	if dirOff < 0 || dirOff+int64(size) > i.size {
+		return fmt.Errorf("ISO9660 directory %q exceeds image bounds", prefix)
+	}
 	data := make([]byte, size)
-	if _, err := i.r.ReadAt(data, int64(lba)*isoSectorSize); err != nil {
+	if _, err := i.r.ReadAt(data, dirOff); err != nil {
 		return err
 	}
 
@@ -295,7 +302,7 @@ func (i *ISO9660Reader) walkDir(lba, size uint32, prefix string, depth int) erro
 		}
 
 		// Handle ISO9660 multi-extent files (>4 GiB files split into consecutive directory records)
-		if existing, exists := i.index[rel]; exists {
+		if existing, exists := i.index[rel]; exists && !existing.entry.IsDir {
 			existing.entry.Size += uint64(extLen)
 			existing.extents = append(existing.extents, udfExtent{
 				offset: int64(extLBA) * isoSectorSize,

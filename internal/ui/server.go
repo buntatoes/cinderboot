@@ -271,6 +271,12 @@ func (s *serverState) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *serverState) handleQuit(w http.ResponseWriter, r *http.Request) {
+	// Pull the plug on any active flash worker before exiting so we don't leave a rogue root process still chewing on the USB stick.
+	s.mu.Lock()
+	if s.cancelFlash != nil {
+		s.cancelFlash()
+	}
+	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "bye"})
 	s.onceQuit.Do(func() {
 		go func() {
@@ -329,6 +335,17 @@ func (s *serverState) broadcast(ev flash.ProgressEvent) {
 		select {
 		case ch <- ev:
 		default:
+			if ev.Done {
+				// Evict one stale progress tick so the final Done/Error event always lands instead of leaving the UI spinning in purgatory forever.
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- ev:
+				default:
+				}
+			}
 		}
 	}
 }
