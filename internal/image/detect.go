@@ -34,6 +34,8 @@ type Info struct {
 	InstallWimPath    string `json:"install_wim_path,omitempty"`
 	InstallWimBytes   uint64 `json:"install_wim_bytes,omitempty"`
 	RequiresWimSplit  bool   `json:"requires_wim_split"`
+	DistroFamily      string `json:"distro_family,omitempty"`
+	DistroBadge       string `json:"distro_badge,omitempty"`
 	RecommendedMode   string `json:"recommended_mode"`
 	Summary           string `json:"summary"`
 }
@@ -138,16 +140,30 @@ func Inspect(imgPath string) (Info, error) {
 			return info, nil
 		}
 
+		prof := DetectLinuxBoot(fs, info.FileName, info.VolumeLabel, "")
+		if prof.Family != DistroGeneric {
+			info.DistroFamily = string(prof.Family)
+		}
+		info.DistroBadge = prof.BadgeLabel()
+
 		if info.HasHybridMBR || info.HasGPT {
 			info.Kind = KindHybridLinuxISO
 			info.RecommendedMode = "raw"
-			info.Summary = fmt.Sprintf("Hybrid Bootable ISO (%s) • Direct Raw Flash Mode", info.ISOFormat)
+			if info.DistroBadge != "" {
+				info.Summary = fmt.Sprintf("%s Hybrid Bootable ISO (%s) • Direct Raw Flash Mode", info.DistroBadge, info.ISOFormat)
+			} else {
+				info.Summary = fmt.Sprintf("Hybrid Bootable ISO (%s) • Direct Raw Flash Mode", info.ISOFormat)
+			}
 			return info, nil
 		}
 
 		info.Kind = KindStandardISO
 		info.RecommendedMode = "iso-fat32"
-		info.Summary = fmt.Sprintf("Standard ISO (%s) • GPT FAT32 Extract Mode", info.ISOFormat)
+		if info.DistroBadge != "" {
+			info.Summary = fmt.Sprintf("%s ISO (%s) • GPT FAT32 Extract Mode", info.DistroBadge, info.ISOFormat)
+		} else {
+			info.Summary = fmt.Sprintf("Standard ISO (%s) • GPT FAT32 Extract Mode", info.ISOFormat)
+		}
 		return info, nil
 	}
 

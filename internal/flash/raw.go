@@ -18,7 +18,8 @@ import (
 
 const (
 	rawChunkSize    = 2 * 1024 * 1024  // 2 MiB aligned sequential I/O (fast + responsive cancel)
-	rawSyncInterval = 16 * 1024 * 1024 // Flush dirty buffers every 16 MiB to prevent USB writeback stalls
+	// Flush every 16 MiB so the OS page cache doesn't lie to the progress bar and then freeze at 99% for three geologic eras.
+	rawSyncInterval = 16 * 1024 * 1024
 	maxRetryAttempt = 3
 )
 
@@ -35,6 +36,7 @@ func isFatalIOError(err error) bool {
 	return false
 }
 
+// Cheap gas-station USB sticks love to sneeze mid-write; back off, re-seek, and smack the same sector again before giving up.
 func writeWithRecovery(ctx context.Context, dst io.Writer, offset uint64, data []byte, emit ProgressSink) error {
 	var lastErr error
 	seeker, canSeek := dst.(io.Seeker)

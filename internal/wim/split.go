@@ -13,7 +13,7 @@ const (
 	wimHeaderSize   = 208
 	wimResEntrySize = 50
 
-	// DefaultMaxPartSize is 3800 MiB — comfortably below FAT32's 4 GiB - 1 byte limit.
+	// DefaultMaxPartSize is 3800 MiB — generous headroom under FAT32's 4 GiB brick wall so nobody hits an off-by-one tragedy at 99.9%.
 	DefaultMaxPartSize uint64 = 3800 * 1024 * 1024
 
 	flagHeaderSpanned uint32 = 0x00000008
@@ -59,6 +59,7 @@ type wimHeader struct {
 	integrity       resHdrShort
 }
 
+// Microsoft crammed a 56-bit size and an 8-bit flag into one 64-bit word because byte alignment is apparently for cowards.
 func parseResHdrShort(b []byte) resHdrShort {
 	var sz uint64
 	for i := 0; i < 7; i++ {

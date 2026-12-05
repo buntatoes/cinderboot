@@ -47,6 +47,7 @@ type shellExecuteInfo struct {
 
 const (
 	seeMaskNoCloseProcess = 0x00000040
+	// Hide the elevated worker console window so users don't panic-close a scary black box mid-flash and brick their thumb drive.
 	swHide                = 0
 )
 
@@ -80,6 +81,7 @@ func RunFlash(ctx context.Context, spec flash.JobSpec, sink flash.ProgressSink) 
 		return err
 	}
 
+	// Summon the sacred Windows UAC chime via ShellExecuteExW("runas") because raw disk writes without admin rights are strictly forbidden by the Fun Police.
 	verbPtr, _ := syscall.UTF16PtrFromString("runas")
 	filePtr, _ := syscall.UTF16PtrFromString(selfExe)
 	params := fmt.Sprintf(`worker --spec "%s" --events "%s" --cancel "%s"`, tmp.specPath, eventsPath, tmp.cancelPath)

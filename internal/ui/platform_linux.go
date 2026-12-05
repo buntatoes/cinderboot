@@ -10,7 +10,7 @@ import (
 )
 
 func openAppWindow(url string) {
-	// Prefer Chromium/Chrome/Brave/Edge in standalone frameless --app mode so it behaves like a native window.
+	// Hijack whatever Chromium-family browser is lying around in --app mode so we get a clean frameless window without shipping a 200 MiB Electron tumor.
 	appBrowsers := []string{"chromium", "google-chrome", "google-chrome-stable", "brave", "microsoft-edge", "vivaldi"}
 	for _, b := range appBrowsers {
 		if path, err := exec.LookPath(b); err == nil {

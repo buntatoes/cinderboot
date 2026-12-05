@@ -19,7 +19,7 @@ type EFIBundle struct {
 }
 
 // ExtractISOEFIBundle extracts UEFI bootloaders (BOOTX64.EFI, grubx64.efi, mmx64.efi, etc.)
-// from a Linux ISO image using 100% pure Go.
+// from a Linux ISO image using 100% pure Go, hunting wherever each distro decided to hide the body.
 func ExtractISOEFIBundle(r io.ReaderAt, totalSize int64, isoFS ImageFS) EFIBundle {
 	bundle := EFIBundle{
 		Files: make(map[string][]byte),
@@ -97,7 +97,7 @@ func ExtractISOEFIBundle(r io.ReaderAt, totalSize int64, isoFS ImageFS) EFIBundl
 						platID := cat[pos+1]
 						if (hdrID == 0x90 || hdrID == 0x91) && platID == 0xEF {
 							entry := cat[pos+32 : pos+64]
-							if entry[0] == 0x88 { // Bootable
+							if entry[0] == 0x88 { // 0x88 means "bootable" in El Torito parlance; anything else is ornamental dead weight.
 								secCnt := uint64(binary.LittleEndian.Uint16(entry[6:8]))
 								loadRBA := uint64(binary.LittleEndian.Uint32(entry[8:12]))
 								if loadRBA > 0 {

@@ -6,7 +6,7 @@
   Modern, **zero-dependency** bootable USB creator for **Linux and Windows** — built from scratch in pure Go standard library (**GPL-3.0**).
 
   <p>
-    <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/badge/release-v0.0.6.1-orange" alt="Release" /></a>
+    <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/badge/release-v0.0.7-orange" alt="Release" /></a>
     <a href="https://github.com/buntatoes/cinderboot/releases"><img src="https://img.shields.io/github/downloads/buntatoes/cinderboot/total?color=brightgreen&label=downloads" alt="Downloads" /></a>
     <img src="https://img.shields.io/badge/dependencies-0%20(Go%20stdlib)-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue" alt="Platform" />
@@ -36,7 +36,7 @@ cinderboot
 ```
 
 ### Windows (`x86_64`)
-Download `cinderboot-v0.0.6.1-win64.exe` from [Releases](../../releases) and run it directly (portable, no installer needed).
+Download `cinderboot-v0.0.7-win64.exe` from [Releases](../../releases) and run it directly (portable, no installer needed).
 
 ### CLI
 ```bash

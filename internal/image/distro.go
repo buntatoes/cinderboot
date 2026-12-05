@@ -16,20 +16,25 @@ const (
 	DistroUbuntu   DistroFamily = "ubuntu"   // Ubuntu, Mint, Zorin, Elementary (casper)
 	DistroFedora   DistroFamily = "fedora"   // Fedora, Rocky, Alma, Nobara, Bazzite (dracut)
 	DistroVoid     DistroFamily = "void"     // Void Linux (dracut void-live)
+	DistroOmarchy  DistroFamily = "omarchy"  // Omarchy (Arch-based archiso / Limine)
 	DistroArch     DistroFamily = "arch"     // Arch, EndeavourOS, CachyOS, Garuda (archiso)
 	DistroManjaro  DistroFamily = "manjaro"  // Manjaro (miso)
 	DistroDebian   DistroFamily = "debian"   // Debian, Kali, Parrot, Tails, MX (live-boot)
 	DistroOpenSUSE DistroFamily = "opensuse" // openSUSE (kiwi / dracut)
+	DistroNixOS    DistroFamily = "nixos"    // NixOS live installer
+	DistroAlpine   DistroFamily = "alpine"   // Alpine Linux live/extended ISO
+	DistroSteamOS  DistroFamily = "steamos"  // SteamOS recovery / live image
 	DistroGeneric  DistroFamily = "generic"
 )
 
 // LinuxBootProfile describes how to boot a Linux ISO from a dedicated GPT partition in GRUB2.
 type LinuxBootProfile struct {
 	Family      DistroFamily
+	Badge       string   // Short user-facing distro label (e.g. "OMARCHY", "CACHYOS", "BAZZITE")
 	DisplayName string
 	KernelPath  string   // e.g. "/casper/vmlinuz" or "/casper_pop-os_.../vmlinuz.efi"
 	InitrdPaths []string // e.g. ["/boot/intel_ucode.img", "/casper/initrd"]
-	KernelArgs  string   // base args parsed from ISO grub.cfg / loader conf / isolinux.cfg (without PARTUUID yet)
+	KernelArgs  string   // base args parsed from ISO grub.cfg / loader conf / isolinux.cfg / limine.conf (without PARTUUID yet)
 	ISOGrubCfg  string   // path to ISO's own grub.cfg if present (for configfile fallback)
 	CasperDir   string   // casper live directory inside ISO (e.g. "/casper_pop-os_22.04_amd64_intel_42")
 	VolumeLabel string
@@ -191,7 +196,41 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 		}
 	}
 
-	// 3. Check ISOLINUX / SYSLINUX configs (Pop!_OS, Debian/Ubuntu derivatives without grub.cfg).
+	// 3. Check Limine boot configs (Omarchy and modern Limine-based ISOs).
+	if prof.KernelPath == "" {
+		limineCandidates := []string{
+			"boot/limine/limine.conf",
+			"boot/limine/limine.cfg",
+			"limine.conf",
+			"limine.cfg",
+			"efi/boot/limine.conf",
+			"efi/boot/limine.cfg",
+		}
+		for _, cand := range limineCandidates {
+			if exact, ok := hasFile(cand); ok {
+				if k, inits, args := parseLimineEntry(readISOFileText(isoFS, strings.TrimPrefix(exact, "/"))); k != "" {
+					prof.KernelPath = k
+					prof.InitrdPaths = inits
+					prof.KernelArgs = args
+					break
+				}
+			}
+		}
+		if prof.KernelPath == "" {
+			for _, cand := range limineCandidates {
+				if raw, ok := efiLower[cand]; ok {
+					if k, inits, args := parseLimineEntry(string(raw)); k != "" {
+						prof.KernelPath = k
+						prof.InitrdPaths = inits
+						prof.KernelArgs = args
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Check ISOLINUX / SYSLINUX configs (Pop!_OS, Debian/Ubuntu derivatives without grub.cfg).
 	if prof.KernelPath == "" {
 		isoLinuxCandidates := []string{
 			"isolinux/isolinux.cfg",
@@ -256,8 +295,27 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 		strings.Contains(lblUpper, "POP!_OS") ||
 		strings.Contains(strings.ToLower(prof.CasperDir), "pop-os") ||
 		strings.Contains(strings.ToLower(prof.KernelArgs), "hostname=pop-os")
+	isOmarchy := strings.Contains(lblUpper, "OMARCHY") ||
+		findFirst([]string{"omarchy/"}, "") != "" ||
+		strings.Contains(strings.ToLower(prof.KernelArgs), "omarchy")
+	isNixOS := strings.Contains(lblUpper, "NIXOS") ||
+		findFirst([]string{"nix-store.squashfs"}, "") != "" ||
+		findFirst([]string{"boot/nix/"}, "") != "" ||
+		strings.Contains(strings.ToLower(prof.KernelArgs), "init=/nix/store/")
+	isAlpine := strings.Contains(lblUpper, "ALPINE") ||
+		(findFirst([]string{"apks/"}, "") != "" && findFirst([]string{"boot/"}, "modloop") != "")
+	isSteamOS := strings.Contains(lblUpper, "STEAMOS") ||
+		findFirst([]string{"efi/steamos/"}, "") != ""
 
 	switch {
+	case isOmarchy:
+		prof.Family = DistroOmarchy
+	case isSteamOS:
+		prof.Family = DistroSteamOS
+	case isNixOS:
+		prof.Family = DistroNixOS
+	case isAlpine:
+		prof.Family = DistroAlpine
 	case strings.Contains(lblUpper, "VOID") || (findFirst([]string{"liveos/"}, "squashfs") != "" && strings.Contains(lblUpper, "VOID")):
 		prof.Family = DistroVoid
 	case isPopOS:
@@ -266,7 +324,7 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 		prof.Family = DistroUbuntu
 	case findFirst([]string{"manjaro/"}, "") != "" || strings.Contains(lblUpper, "MANJARO"):
 		prof.Family = DistroManjaro
-	case findFirst([]string{"arch/boot/"}, "vmlinuz") != "" || strings.Contains(lblUpper, "ARCH") || strings.Contains(lblUpper, "ENDEAVOUR") || strings.Contains(lblUpper, "CACHY"):
+	case findFirst([]string{"arch/boot/"}, "vmlinuz") != "" || strings.Contains(lblUpper, "ARCH") || strings.Contains(lblUpper, "ENDEAVOUR") || strings.Contains(lblUpper, "CACHY") || strings.Contains(lblUpper, "GARUDA"):
 		prof.Family = DistroArch
 	case findFirst([]string{"images/pxeboot/"}, "vmlinuz") != "" || strings.Contains(lblUpper, "FEDORA") || strings.Contains(lblUpper, "NOBARA") || strings.Contains(lblUpper, "BAZZITE"):
 		prof.Family = DistroFedora
@@ -275,6 +333,7 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 	case findFirst([]string{"boot/x86_64/loader/"}, "linux") != "" || strings.Contains(lblUpper, "OPENSUSE"):
 		prof.Family = DistroOpenSUSE
 	}
+	prof.Badge = detectDistroBadge(prof.Family, lblUpper)
 
 	// Fill in fallback kernel/initrd paths if not already resolved from ISO boot configs.
 	if prof.KernelPath == "" {
@@ -294,14 +353,14 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 			if initrd := findFirst([]string{"boot/"}, "initrd"); initrd != "" {
 				prof.InitrdPaths = []string{initrd}
 			}
-		case DistroArch:
-			prof.KernelPath = findFirst([]string{"arch/boot/x86_64/", "boot/x86_64/"}, "vmlinuz")
+		case DistroOmarchy, DistroArch, DistroSteamOS:
+			prof.KernelPath = findFirst([]string{"arch/boot/x86_64/", "boot/x86_64/", "boot/"}, "vmlinuz")
 			for _, u := range []string{"intel-ucode.img", "amd-ucode.img"} {
 				if p := findFirst([]string{"arch/boot/", "boot/"}, u); p != "" {
 					prof.InitrdPaths = append(prof.InitrdPaths, p)
 				}
 			}
-			if initrd := findFirst([]string{"arch/boot/x86_64/", "boot/x86_64/"}, "initramfs"); initrd != "" {
+			if initrd := findFirst([]string{"arch/boot/x86_64/", "boot/x86_64/", "boot/"}, "initramfs"); initrd != "" {
 				prof.InitrdPaths = append(prof.InitrdPaths, initrd)
 			}
 		case DistroManjaro:
@@ -322,6 +381,19 @@ func DetectLinuxBootWithEFI(isoFS ImageFS, efiFiles map[string][]byte, fileName,
 		case DistroOpenSUSE:
 			prof.KernelPath = findFirst([]string{"boot/x86_64/loader/"}, "linux")
 			if initrd := findFirst([]string{"boot/x86_64/loader/"}, "initrd"); initrd != "" {
+				prof.InitrdPaths = []string{initrd}
+			}
+		case DistroNixOS:
+			prof.KernelPath = findFirst([]string{"boot/"}, "bzimage")
+			if prof.KernelPath == "" {
+				prof.KernelPath = findFirst([]string{"boot/"}, "vmlinuz")
+			}
+			if initrd := findFirst([]string{"boot/"}, "initrd"); initrd != "" {
+				prof.InitrdPaths = []string{initrd}
+			}
+		case DistroAlpine:
+			prof.KernelPath = findFirst([]string{"boot/"}, "vmlinuz")
+			if initrd := findFirst([]string{"boot/"}, "initramfs"); initrd != "" {
 				prof.InitrdPaths = []string{initrd}
 			}
 		}
@@ -390,7 +462,7 @@ func (p LinuxBootProfile) BuildKernelArgs(partUUID string) string {
 		args = replaceOrAddRootLive(args, "root=live:PARTUUID="+partUUID)
 		return args
 
-	case DistroArch:
+	case DistroOmarchy, DistroArch, DistroSteamOS:
 		if args == "" {
 			args = "archisobasedir=arch"
 		}
@@ -426,11 +498,116 @@ func (p LinuxBootProfile) BuildKernelArgs(partUUID string) string {
 		args = replaceOrAddRootLive(args, "root=live:PARTUUID="+partUUID)
 		return args
 
+	case DistroNixOS:
+		args = stripArgPrefix(args, "root=LABEL=")
+		args = stripArgPrefix(args, "root=UUID=")
+		args = stripArgPrefix(args, "root=PARTUUID=")
+		args = stripArgPrefix(args, "root=/dev/disk/by-label/")
+		args = stripArgPrefix(args, "root=/dev/disk/by-partuuid/")
+		return strings.TrimSpace("root=PARTUUID=" + partUUID + " " + args)
+
+	case DistroAlpine:
+		if args == "" {
+			args = "modules=loop,squashfs,sd-mod,usb-storage quiet"
+		}
+		return args
+
 	default:
 		if strings.Contains(args, "root=live:CDLABEL=") || strings.Contains(args, "root=live:LABEL=") {
 			return replaceOrAddRootLive(args, "root=live:PARTUUID="+partUUID)
 		}
 		return args
+	}
+}
+
+// BadgeLabel returns a short, distinct uppercase badge for the boot menu (e.g. "OMARCHY", "CACHYOS").
+func (p LinuxBootProfile) BadgeLabel() string {
+	if strings.TrimSpace(p.Badge) != "" {
+		return strings.TrimSpace(p.Badge)
+	}
+	if p.Family != "" && p.Family != DistroGeneric {
+		return strings.ToUpper(string(p.Family))
+	}
+	return ""
+}
+
+// BuildSafeGraphicsArgs returns kernel parameters with nomodeset enabled and splash suppressed
+// for when your GPU wakes up and chooses absolute violence during live boot.
+func (p LinuxBootProfile) BuildSafeGraphicsArgs(partUUID string) string {
+	args := p.BuildKernelArgs(partUUID)
+	args = stripExactToken(args, "quiet")
+	args = stripExactToken(args, "splash")
+	args = stripArgPrefix(args, "splash=")
+	if !hasExactToken(args, "nomodeset") {
+		args = insertBeforeDashDash(args, "nomodeset")
+	}
+	return strings.TrimSpace(args)
+}
+
+// BuildCopyToRAMArgs returns kernel parameters that shove the entire live distro into RAM when
+// supported by the distro family, so you can yank the USB stick out mid-session like a total maniac.
+func (p LinuxBootProfile) BuildCopyToRAMArgs(partUUID string) (string, bool) {
+	base := p.BuildKernelArgs(partUUID)
+	switch p.Family {
+	case DistroOmarchy, DistroArch, DistroManjaro, DistroSteamOS:
+		base = stripArgPrefix(base, "copytoram=")
+		return strings.TrimSpace(base + " copytoram=y"), true
+	case DistroPopOS, DistroUbuntu, DistroDebian:
+		if !hasExactToken(base, "toram") {
+			base = insertBeforeDashDash(base, "toram")
+		}
+		return strings.TrimSpace(base), true
+	case DistroFedora, DistroVoid, DistroOpenSUSE:
+		if !hasExactToken(base, "rd.live.ram=1") {
+			base = strings.TrimSpace(base + " rd.live.ram=1")
+		}
+		return base, true
+	case DistroNixOS:
+		if !hasExactToken(base, "copytoram") {
+			base = strings.TrimSpace(base + " copytoram")
+		}
+		return base, true
+	default:
+		return "", false
+	}
+}
+
+func detectDistroBadge(family DistroFamily, lblUpper string) string {
+	switch {
+	case strings.Contains(lblUpper, "OMARCHY"):
+		return "OMARCHY"
+	case strings.Contains(lblUpper, "CACHY"):
+		return "CACHYOS"
+	case strings.Contains(lblUpper, "ENDEAVOUR"):
+		return "ENDEAVOUROS"
+	case strings.Contains(lblUpper, "GARUDA"):
+		return "GARUDA"
+	case strings.Contains(lblUpper, "BAZZITE"):
+		return "BAZZITE"
+	case strings.Contains(lblUpper, "NOBARA"):
+		return "NOBARA"
+	case strings.Contains(lblUpper, "LINUX MINT") || strings.Contains(lblUpper, "LINUXMINT"):
+		return "MINT"
+	case strings.Contains(lblUpper, "ZORIN"):
+		return "ZORIN"
+	case strings.Contains(lblUpper, "ELEMENTARY"):
+		return "ELEMENTARY"
+	case strings.Contains(lblUpper, "KALI"):
+		return "KALI"
+	case strings.Contains(lblUpper, "TAILS"):
+		return "TAILS"
+	case strings.Contains(lblUpper, "PARROT"):
+		return "PARROT"
+	case strings.Contains(lblUpper, "ROCKY"):
+		return "ROCKY"
+	case strings.Contains(lblUpper, "ALMA"):
+		return "ALMALINUX"
+	case strings.Contains(lblUpper, "STEAMOS"):
+		return "STEAMOS"
+	case family != "" && family != DistroGeneric:
+		return strings.ToUpper(string(family))
+	default:
+		return ""
 	}
 }
 
@@ -519,6 +696,92 @@ func parseSystemdBootEntry(cfg string) (kernel string, initrds []string, args st
 		}
 	}
 	return kernel, initrds, strings.Join(optParts, " ")
+}
+
+// parseLimineEntry extracts the first Linux boot entry from a Limine configuration file
+// (delightfully clean compared to GRUB's Turing-complete shell soup — just strip the boot(): URI frosting).
+func parseLimineEntry(cfg string) (kernel string, initrds []string, args string) {
+	if cfg == "" {
+		return "", nil, ""
+	}
+	type limineEntry struct {
+		title    string
+		protocol string
+		kernel   string
+		initrds  []string
+		args     []string
+	}
+	var entries []limineEntry
+	var cur *limineEntry
+
+	flush := func() {
+		if cur != nil && cur.kernel != "" {
+			proto := strings.ToLower(strings.TrimSpace(cur.protocol))
+			if proto == "" || proto == "linux" {
+				entries = append(entries, *cur)
+			}
+		}
+		cur = nil
+	}
+
+	for _, raw := range strings.Split(cfg, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "/") || strings.HasPrefix(line, ":") {
+			flush()
+			title := strings.TrimLeft(line, "/:+ ")
+			cur = &limineEntry{title: title}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:colon]))
+		val := strings.TrimSpace(line[colon+1:])
+		if val == "" {
+			continue
+		}
+		switch key {
+		case "protocol":
+			cur.protocol = val
+		case "kernel_path", "path":
+			if cur.kernel == "" {
+				cur.kernel = normalizeLiminePath(val)
+			}
+		case "module_path":
+			if p := normalizeLiminePath(val); p != "" {
+				cur.initrds = append(cur.initrds, p)
+			}
+		case "kernel_cmdline", "cmdline":
+			cur.args = append(cur.args, val)
+		}
+	}
+	flush()
+
+	if len(entries) == 0 {
+		return "", nil, ""
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return loaderEntryPriority(entries[i].title) < loaderEntryPriority(entries[j].title)
+	})
+	best := entries[0]
+	return best.kernel, best.initrds, strings.TrimSpace(strings.Join(best.args, " "))
+}
+
+func normalizeLiminePath(val string) string {
+	// Strip optional Limine URI prefix like "boot():/arch/boot/x86_64/vmlinuz-linux" or "boot:///..."
+	if idx := strings.Index(val, "://"); idx >= 0 {
+		val = val[idx+3:]
+	} else if idx := strings.Index(val, "):"); idx >= 0 {
+		val = val[idx+2:]
+	}
+	return normalizeBootPath(val)
 }
 
 func parseIsolinuxConfig(isoFS ImageFS, filesLower map[string]string, cfgPath string, visited map[string]bool, depth int) (kernel string, initrds []string, args string) {
@@ -673,6 +936,26 @@ func stripArgPrefix(args, prefix string) string {
 	var out []string
 	for _, tok := range strings.Fields(args) {
 		if strings.HasPrefix(tok, prefix) {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return strings.Join(out, " ")
+}
+
+func hasExactToken(args, target string) bool {
+	for _, tok := range strings.Fields(args) {
+		if tok == target {
+			return true
+		}
+	}
+	return false
+}
+
+func stripExactToken(args, target string) string {
+	var out []string
+	for _, tok := range strings.Fields(args) {
+		if tok == target {
 			continue
 		}
 		out = append(out, tok)

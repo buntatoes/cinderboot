@@ -47,6 +47,7 @@ func (d Drive) DisplayLabel() string {
 }
 
 // ValidateTarget enforces Cinderboot's hardware safety checks before any destructive write.
+// Paranoia checkpoint: if this disk even smells like an OS drive, tell the caller to kick rocks before we turn their PC into a paperweight.
 func ValidateTarget(d Drive, allowNonRemovableUSB bool) error {
 	if strings.TrimSpace(d.DevicePath) == "" {
 		return ErrEmptyDevice
@@ -72,6 +73,7 @@ func ValidateTarget(d Drive, allowNonRemovableUSB bool) error {
 }
 
 // IsProtectedMount returns true for OS-critical Linux or Windows mount paths.
+// Sacred ground: touch any of these and you'll be reinstalling your OS from a library PC while questioning every life choice.
 func IsProtectedMount(mountPoint string) bool {
 	mp := strings.TrimSpace(mountPoint)
 	if mp == "" {
@@ -89,6 +91,7 @@ func IsProtectedMount(mountPoint string) bool {
 }
 
 // FormatBytes formats a byte count into a clean binary-prefixed size string (e.g., "29.3 GiB").
+// Binary prefixes because storage vendors selling "64 GB" sticks that hold 57.6 GiB is the longest-running scam in consumer electronics.
 func FormatBytes(b uint64) string {
 	const (
 		kib = 1024

@@ -71,6 +71,7 @@ func RunDesktop(opts RunOptions) error {
 	rendered := strings.ReplaceAll(string(htmlBytes), "{{TOKEN}}", token)
 	rendered = strings.ReplaceAll(rendered, "{{VERSION}}", version.Version)
 
+	// Bind strictly to 127.0.0.1 with a random per-launch token so random LAN gremlins can't wipe your USB stick from across the coffee shop.
 	addr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

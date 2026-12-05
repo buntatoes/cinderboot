@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	// Only 28 bits of a "32-bit" FAT entry are actually cluster numbers because the top 4 bits were reserved for vibes and future regret.
 	fat32EOC       uint32 = 0x0FFFFFFF
 	fat32Free      uint32 = 0x00000000
 	fat32AttrRO    byte   = 0x01
@@ -438,6 +439,7 @@ func (f *FAT32Writer) addDirEntry(dir *fatDirState, name string, attr byte, firs
 }
 
 func (f *FAT32Writer) buildBootSector() []byte {
+	// Classic x86 jump + "MSWIN4.1" OEM string so picky UEFI firmwares don't throw a tantrum over a perfectly valid boot sector.
 	b := make([]byte, f.sectorSize)
 	b[0] = 0xEB
 	b[1] = 0x58
@@ -476,6 +478,7 @@ func (f *FAT32Writer) buildFSInfoSector() []byte {
 	return b
 }
 
+// Scale cluster sizes up with partition capacity so formatting a chonky 256 GiB drive doesn't eat half your RAM for one fat-ass allocation table.
 func chooseSectorsPerCluster(partSize uint64) uint32 {
 	const gib = uint64(1024 * 1024 * 1024)
 	switch {
@@ -487,8 +490,10 @@ func chooseSectorsPerCluster(partSize uint64) uint32 {
 		return 16 // 8 KiB
 	case partSize <= 32*gib:
 		return 32 // 16 KiB
-	default:
+	case partSize <= 128*gib:
 		return 64 // 32 KiB
+	default:
+		return 128 // 64 KiB
 	}
 }
 

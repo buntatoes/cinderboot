@@ -35,6 +35,7 @@ var embeddedIconSVG []byte
 var embeddedIconPNG []byte
 
 func main() {
+	// Zero args means the user wants pretty buttons instead of squinting at flags like a Victorian telegraph operator.
 	if len(os.Args) < 2 {
 		if err := ui.RunDesktop(ui.RunOptions{Icon: embeddedIconSVG}); err != nil {
 			fatalf("UI error: %v", err)
@@ -143,6 +144,9 @@ func runInspect(args []string) {
 	fmt.Printf("File:        %s (%s)\n", info.FileName, device.FormatBytes(uint64(info.SizeBytes)))
 	fmt.Printf("Detected:    %s\n", info.Summary)
 	fmt.Printf("Mode:        %s\n", info.RecommendedMode)
+	if info.DistroBadge != "" {
+		fmt.Printf("Distro:      %s\n", info.DistroBadge)
+	}
 	if info.VolumeLabel != "" {
 		fmt.Printf("Label:       %s\n", info.VolumeLabel)
 	}
@@ -177,6 +181,11 @@ func runFlashCLI(args []string) {
 	noBitLocker := fs.Bool("win-no-bitlocker", false, "Windows 11: disable automatic BitLocker encryption")
 	skipPrivacy := fs.Bool("win-skip-privacy", false, "Windows 11: skip OOBE privacy prompts")
 	winUser := fs.String("win-user", "", "Windows 11: optional local admin username")
+	bootTheme := fs.String("boot-theme", "cinder", "Multiboot GRUB menu theme: cinder, omarchy, nord, catppuccin, gruvbox, classic")
+	bootTimeout := fs.Int("boot-timeout", 30, "Multiboot GRUB menu timeout in seconds (-1 to wait indefinitely)")
+	mbData := fs.Bool("multiboot-data", false, "Multiboot: format remaining unallocated USB space as a shared FAT32 storage partition")
+	mbDataLabel := fs.String("multiboot-data-label", "CINDERDATA", "Multiboot: volume label for shared FAT32 storage partition (max 11 chars)")
+	mbNoExtra := fs.Bool("no-extra-boot", false, "Multiboot: omit Safe Graphics (nomodeset) and Copy-to-RAM boot options submenu")
 	_ = fs.Parse(args)
 
 	if len(imgPaths) == 0 || *devPath == "" {
@@ -197,15 +206,28 @@ func runFlashCLI(args []string) {
 		inspected = append(inspected, info)
 	}
 
+	// Make the user type ERASE like a nuclear launch key so nobody fat-fingers their 4 TB media archive into oblivion.
 	if !*yes {
 		fmt.Printf("\nWARNING: ALL DATA ON THIS USB DRIVE WILL BE ERASED!\n")
 		fmt.Printf("  Target: %s\n", drv.DisplayLabel())
-		if len(inspected) == 1 {
+		isMultiboot := *mode == string(flash.ModeMultiboot) || len(inspected) > 1
+		if !isMultiboot {
 			fmt.Printf("  Image:  %s (%s)\n", inspected[0].FileName, inspected[0].Summary)
 		} else {
-			fmt.Printf("  Mode:   Multi-Distro Linux UEFI USB (%d ISOs)\n", len(inspected))
+			timeoutLabel := fmt.Sprintf("%ds", *bootTimeout)
+			if *bootTimeout < 0 {
+				timeoutLabel = "wait"
+			} else if *bootTimeout == 0 {
+				timeoutLabel = "30s"
+			} else if *bootTimeout > 300 {
+				timeoutLabel = "300s"
+			}
+			fmt.Printf("  Mode:   Multi-Distro Linux UEFI USB (%d ISO(s), theme=%s, timeout=%s)\n", len(inspected), *bootTheme, timeoutLabel)
 			for i, info := range inspected {
 				fmt.Printf("    %d. %s (%s)\n", i+1, info.FileName, device.FormatBytes(uint64(info.SizeBytes)))
+			}
+			if *mbData {
+				fmt.Printf("  Data:   Format remaining space as FAT32 (%s)\n", *mbDataLabel)
 			}
 		}
 		fmt.Printf("Type ERASE to continue: ")
@@ -233,6 +255,13 @@ func runFlashCLI(args []string) {
 			DisableBitLocker:   *noBitLocker,
 			SkipPrivacy:        *skipPrivacy,
 			LocalUsername:      *winUser,
+		},
+		Multiboot: flash.MultibootOptions{
+			MenuTheme:        *bootTheme,
+			TimeoutSeconds:   *bootTimeout,
+			CreateDataPart:   *mbData,
+			DataPartLabel:    *mbDataLabel,
+			DisableExtraBoot: *mbNoExtra,
 		},
 	}
 
@@ -286,6 +315,7 @@ func runWorker(args []string) {
 		os.Exit(2)
 	}
 
+	// Elevated workers yell their life story as JSON lines because Windows UAC refuses to share a goddamn pipe like an adult.
 	var out io.Writer = os.Stdout
 	var evFile *os.File
 	if *eventsPath != "" {

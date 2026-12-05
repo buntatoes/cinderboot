@@ -15,6 +15,7 @@ import (
 )
 
 var (
+	// Talking raw Win32 IOCTLs straight to kernel32 like it's 1998 and we have nothing left to lose.
 	kernel32DLL        = syscall.NewLazyDLL("kernel32.dll")
 	procGetLogicalDrvs = kernel32DLL.NewProc("GetLogicalDrives")
 )
@@ -32,6 +33,7 @@ const (
 
 	storageDeviceProperty = 0
 	propertyStandardQuery = 0
+	// Win32 STORAGE_BUS_TYPE says 7 is USB; everything else is probably an internal NVMe praying we don't have butterfingers today.
 	busTypeUSB            = 7
 )
 
@@ -72,6 +74,7 @@ func ListRemovable(opts ListOptions) ([]Drive, error) {
 	diskLetters, sysDisk := mapDriveLettersToDisks()
 
 	var drives []Drive
+	// Nobody has 65 USB sticks plugged in at once, and if they do, their power supply is already screaming for mercy.
 	for diskNum := uint32(0); diskNum < 64; diskNum++ {
 		if diskNum == sysDisk {
 			continue

@@ -42,6 +42,7 @@ func RunFlash(ctx context.Context, spec flash.JobSpec, sink flash.ProgressSink) 
 	}
 	defer tmp.cleanup()
 
+	// Beg the OS for root like a raccoon rattling a locked trash can: pkexec for pretty GUI prompts, sudo if we're slumming it in a terminal.
 	var cmd *exec.Cmd
 	if pkexec, err := exec.LookPath("pkexec"); err == nil {
 		cmd = exec.Command(pkexec, selfExe, "worker", "--spec", tmp.specPath, "--cancel", tmp.cancelPath)
@@ -77,7 +78,7 @@ func RunFlash(ctx context.Context, spec flash.JobSpec, sink flash.ProgressSink) 
 		case <-ctx.Done():
 			tmp.triggerCancel()
 			_ = stdinPipe.Close()
-			// Give the root worker a moment to stop cleanly before attempting fallback signal.
+			// Give the root worker four whole seconds to pack its bags and get out before we lob a polite SIGTERM through its window.
 			select {
 			case <-doneCh:
 				return

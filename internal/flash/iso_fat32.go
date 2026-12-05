@@ -16,6 +16,7 @@ import (
 	"github.com/buntatoes/cinderboot/internal/wim"
 )
 
+// 4 GiB minus 1 byte: the ancient FAT32 ceiling that keeps forcing us to chop Windows install.wim into neat little pieces.
 const fat32FileLimit uint64 = (1 << 32) - 1
 
 func flashISOFAT32ToDrive(ctx context.Context, spec JobSpec, info image.Info, drv device.Drive, emit ProgressSink) error {
@@ -50,8 +51,7 @@ func flashISOFAT32ToDrive(ctx context.Context, spec JobSpec, info image.Info, dr
 }
 
 // WriteISOFAT32 writes a clean GPT + FAT32 filesystem directly onto dst using 100% pure Go,
-// streaming every file from the ISO (UDF 1.02 or ISO9660), automatically splitting >4 GiB
-// Microsoft .wim files into .swm parts, and optionally injecting autounattend.xml.
+// streaming every file from the ISO, auto-splitting >4 GiB .wim files into .swm parts, and keeping Secure Boot happy without smuggling sketchy NTFS drivers.
 func WriteISOFAT32(
 	ctx context.Context,
 	spec JobSpec,

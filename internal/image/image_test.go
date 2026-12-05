@@ -343,3 +343,163 @@ func TestDetectPopOSFromIsolinuxInclude(t *testing.T) {
 		t.Fatalf("missing PARTUUID live-media pin: %s", args)
 	}
 }
+
+func TestDetectOmarchyFromLimineConfig(t *testing.T) {
+	iso := memISOFS{
+		files: map[string][]byte{
+			"arch/boot/x86_64/vmlinuz-linux":       []byte("OMARCHY-KERNEL"),
+			"arch/boot/intel-ucode.img":            []byte("INTEL-UCODE"),
+			"arch/boot/x86_64/initramfs-linux.img": []byte("OMARCHY-INITRD"),
+			"boot/limine/limine.conf": []byte(
+				"timeout: 5\n" +
+					"/UEFI Memtest\n" +
+					"    protocol: efi_chainload\n" +
+					"    path: boot():/EFI/BOOT/memtest.efi\n" +
+					"/Omarchy Fallback\n" +
+					"    protocol: linux\n" +
+					"    kernel_path: boot():/arch/boot/x86_64/vmlinuz-linux\n" +
+					"    kernel_cmdline: archisobasedir=arch fallback\n" +
+					"/Omarchy Live\n" +
+					"    protocol: linux\n" +
+					"    kernel_path: boot():/arch/boot/x86_64/vmlinuz-linux\n" +
+					"    module_path: boot():/arch/boot/intel-ucode.img\n" +
+					"    module_path: boot():/arch/boot/x86_64/initramfs-linux.img\n" +
+					"    kernel_cmdline: archisobasedir=arch archisolabel=OMARCHY_2026 quiet splash\n",
+			),
+		},
+	}
+
+	prof := DetectLinuxBoot(iso, "omarchy-2026.iso", "OMARCHY_2026", "2026-04-01-12-00-00-00")
+	if prof.Family != DistroOmarchy {
+		t.Fatalf("expected DistroOmarchy, got %q", prof.Family)
+	}
+	if prof.BadgeLabel() != "OMARCHY" {
+		t.Fatalf("expected OMARCHY badge, got %q", prof.BadgeLabel())
+	}
+	if prof.KernelPath != "/arch/boot/x86_64/vmlinuz-linux" {
+		t.Fatalf("unexpected kernel path: %q", prof.KernelPath)
+	}
+	if len(prof.InitrdPaths) != 2 {
+		t.Fatalf("expected 2 initrds from limine.conf, got %v", prof.InitrdPaths)
+	}
+
+	uuid := "12345678-90ab-cdef-1234-567890abcdef"
+	args := prof.BuildKernelArgs(uuid)
+	if !strings.Contains(args, "archisodevice=/dev/disk/by-partuuid/"+uuid) {
+		t.Fatalf("missing archisodevice PARTUUID pin: %s", args)
+	}
+	if strings.Contains(args, "archisolabel=") {
+		t.Fatalf("expected archisolabel stripped, got: %s", args)
+	}
+
+	safe := prof.BuildSafeGraphicsArgs(uuid)
+	if !strings.Contains(safe, "nomodeset") || strings.Contains(safe, "quiet") || strings.Contains(safe, "splash") {
+		t.Fatalf("unexpected Safe Graphics args: %s", safe)
+	}
+
+	ram, ok := prof.BuildCopyToRAMArgs(uuid)
+	if !ok || !strings.Contains(ram, "copytoram=y") {
+		t.Fatalf("expected copytoram=y for Omarchy, got ok=%v args=%q", ok, ram)
+	}
+}
+
+func TestDetectExpandedDistroProfilesAndBadges(t *testing.T) {
+	uuid := "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
+
+	cases := []struct {
+		name      string
+		fileName  string
+		label     string
+		files     map[string][]byte
+		wantFam   DistroFamily
+		wantBadge string
+		wantRAM   string
+	}{
+		{
+			name:     "NixOS",
+			fileName: "nixos-graphical-25.05-x86_64-linux.iso",
+			label:    "nixos-graphical-25.05",
+			files: map[string][]byte{
+				"nix-store.squashfs": []byte("NIX"),
+				"boot/bzImage":       []byte("K"),
+				"boot/initrd":        []byte("I"),
+			},
+			wantFam:   DistroNixOS,
+			wantBadge: "NIXOS",
+			wantRAM:   "copytoram",
+		},
+		{
+			name:     "Alpine",
+			fileName: "alpine-extended-3.21-x86_64.iso",
+			label:    "alpine-ext 3.21",
+			files: map[string][]byte{
+				"apks/x86_64/APKINDEX.tar.gz": []byte("A"),
+				"boot/vmlinuz-lts":            []byte("K"),
+				"boot/initramfs-lts":          []byte("I"),
+				"boot/modloop-lts":            []byte("M"),
+			},
+			wantFam:   DistroAlpine,
+			wantBadge: "ALPINE",
+			wantRAM:   "",
+		},
+		{
+			name:     "CachyOS",
+			fileName: "cachyos-desktop-linux-250101.iso",
+			label:    "CACHYOS_2501",
+			files: map[string][]byte{
+				"arch/boot/x86_64/vmlinuz-linux-cachyos": []byte("K"),
+				"arch/boot/x86_64/initramfs-linux.img":   []byte("I"),
+			},
+			wantFam:   DistroArch,
+			wantBadge: "CACHYOS",
+			wantRAM:   "copytoram=y",
+		},
+		{
+			name:     "Bazzite",
+			fileName: "bazzite-deck-stable-amd64.iso",
+			label:    "Bazzite-41",
+			files: map[string][]byte{
+				"images/pxeboot/vmlinuz":    []byte("K"),
+				"images/pxeboot/initrd.img": []byte("I"),
+			},
+			wantFam:   DistroFedora,
+			wantBadge: "BAZZITE",
+			wantRAM:   "rd.live.ram=1",
+		},
+		{
+			name:     "SteamOS",
+			fileName: "steamdeck-recovery-4.img.iso",
+			label:    "STEAMOS_RECOVERY",
+			files: map[string][]byte{
+				"efi/steamos/grubx64.efi":        []byte("E"),
+				"arch/boot/x86_64/vmlinuz-linux": []byte("K"),
+			},
+			wantFam:   DistroSteamOS,
+			wantBadge: "STEAMOS",
+			wantRAM:   "copytoram=y",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := DetectLinuxBoot(memISOFS{files: tc.files}, tc.fileName, tc.label, "2026-01-01-00-00-00-00")
+			if prof.Family != tc.wantFam {
+				t.Fatalf("family: got %q, want %q", prof.Family, tc.wantFam)
+			}
+			if prof.BadgeLabel() != tc.wantBadge {
+				t.Fatalf("badge: got %q, want %q", prof.BadgeLabel(), tc.wantBadge)
+			}
+			if prof.KernelPath == "" {
+				t.Fatalf("expected fallback kernel path for %s", tc.name)
+			}
+			ramArgs, ok := prof.BuildCopyToRAMArgs(uuid)
+			if tc.wantRAM == "" {
+				if ok {
+					t.Fatalf("expected CopyToRAM unsupported for %s, got %q", tc.name, ramArgs)
+				}
+			} else if !ok || !strings.Contains(ramArgs, tc.wantRAM) {
+				t.Fatalf("expected CopyToRAM %q for %s, got ok=%v args=%q", tc.wantRAM, tc.name, ok, ramArgs)
+			}
+		})
+	}
+}

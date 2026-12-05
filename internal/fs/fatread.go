@@ -59,6 +59,7 @@ func OpenFATReader(r io.ReaderAt, size int64) (*FATReader, error) {
 	if _, err := r.ReadAt(bpb, 0); err != nil {
 		return nil, err
 	}
+	// No 0x55AA signature means this isn't FAT — it's probably just raw garbage pretending to be a filesystem.
 	if bpb[510] != 0x55 || bpb[511] != 0xAA {
 		return nil, ErrNotFAT
 	}
@@ -81,6 +82,7 @@ func OpenFATReader(r io.ReaderAt, size int64) (*FATReader, error) {
 		return nil, ErrNotFAT
 	}
 
+	// FAT12/16/32 splits total sector counts across two different offsets because sticking to one field would've been way too goddamn sensible.
 	totSec := totSec16
 	if totSec == 0 {
 		totSec = totSec32

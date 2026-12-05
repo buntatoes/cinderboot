@@ -30,7 +30,7 @@ type ImageFS interface {
 }
 
 // UDFReader is our pure-Go read-only OSTA UDF 1.02 (ECMA-167) parser
-// supporting standard Microsoft Windows 10/11 ISOs created by oscdimg.
+// supporting standard Microsoft Windows 10/11 ISOs created by oscdimg — an entire over-engineered optical disc spec just to ship a 6 GiB install.wim.
 type UDFReader struct {
 	r           io.ReaderAt
 	size        int64
@@ -68,7 +68,7 @@ func OpenUDF(r io.ReaderAt, totalSize int64) (*UDFReader, error) {
 		return nil, ErrNotUDF
 	}
 
-	// Read Anchor Volume Descriptor Pointer (AVDP) at sector 256.
+	// Read Anchor Volume Descriptor Pointer (AVDP) parked at sector 256 like a dead-drop briefcase in a spy movie.
 	avdp := make([]byte, udfSectorSize)
 	if _, err := r.ReadAt(avdp, 256*udfSectorSize); err != nil {
 		return nil, ErrNotUDF

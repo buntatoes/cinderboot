@@ -22,6 +22,15 @@ const (
 	ModeMultiboot    Mode = "multiboot"
 )
 
+// MultibootOptions customizes the generated UEFI multiboot menu and optional shared storage partition.
+type MultibootOptions struct {
+	MenuTheme        string `json:"menu_theme,omitempty"`
+	TimeoutSeconds   int    `json:"timeout_seconds,omitempty"`
+	CreateDataPart   bool   `json:"create_data_part,omitempty"`
+	DataPartLabel    string `json:"data_part_label,omitempty"`
+	DisableExtraBoot bool   `json:"disable_extra_boot,omitempty"`
+}
+
 // JobSpec defines all parameters for a single flash operation (serializable for privileged worker IPC).
 type JobSpec struct {
 	ImagePath       string           `json:"image_path"`
@@ -32,6 +41,7 @@ type JobSpec struct {
 	Verify          bool             `json:"verify"`
 	IncludeFixedUSB bool             `json:"include_fixed_usb"`
 	Unattend        unattend.Options `json:"unattend"`
+	Multiboot       MultibootOptions `json:"multiboot,omitempty"`
 }
 
 // ProgressEvent is streamed from the flash engine (or elevated worker) to GUI/CLI listeners.

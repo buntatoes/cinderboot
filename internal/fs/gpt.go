@@ -11,7 +11,8 @@ import (
 	"unicode/utf16"
 )
 
-// Standard UEFI GPT partition type GUIDs (stored in Microsoft mixed-endian on-disk format).
+// Standard UEFI GPT partition type GUIDs (stored in Microsoft mixed-endian on-disk format:
+// half little-endian, half big-endian, 100% designed by a committee that hated future programmers).
 var (
 	// GPTTypeBasicData = EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
 	GPTTypeBasicData = [16]byte{
@@ -91,7 +92,7 @@ func WriteGPT(w io.WriteSeeker, diskSize uint64, sectorSize uint32, partitions [
 		return fmt.Errorf("too many GPT partitions: %d", len(partitions))
 	}
 
-	// 1. Protective MBR (LBA 0)
+	// 1. Protective MBR (LBA 0) — type 0xEE tells prehistoric BIOS tools "back off, boomer, this disk belongs to GPT now."
 	mbr := make([]byte, sec)
 	mbr[446+4] = 0xEE // GPT Protective partition type
 	mbr[446+1] = 0x00
@@ -106,6 +107,7 @@ func WriteGPT(w io.WriteSeeker, diskSize uint64, sectorSize uint32, partitions [
 		mbrSectors = 0xFFFFFFFF
 	}
 	binary.LittleEndian.PutUint32(mbr[446+12:446+16], uint32(mbrSectors))
+	// 0x55AA: the two-byte tramp stamp every boot sector since the 1981 IBM PC refuses to leave home without.
 	mbr[510] = 0x55
 	mbr[511] = 0xAA
 

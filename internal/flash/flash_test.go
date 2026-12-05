@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -653,5 +654,251 @@ func buildSyntheticLinuxISO(t *testing.T, outPath, label, ts16 string, files map
 		if err := fw.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestWriteMultibootThemeExtraBootAndSharedDataPartition(t *testing.T) {
+	dir := t.TempDir()
+
+	ubuntuISO := filepath.Join(dir, "ubuntu-24.04-desktop-amd64.iso")
+	omarchyISO := filepath.Join(dir, "omarchy-2026.iso")
+
+	buildSyntheticLinuxISO(t, ubuntuISO, "UBUNTU 24_04", "2024082716232600", map[string][]byte{
+		"casper/vmlinuz":             []byte("UBUNTU-KERNEL"),
+		"casper/initrd":              []byte("UBUNTU-INITRD"),
+		"boot/grub/fonts/unicode.pf2": []byte("FILE\x00\x00\x00\x04PFF2FAKE-FONT-DATA"),
+		"boot/grub/grub.cfg":         []byte("menuentry \"Try Ubuntu\" {\n  linux /casper/vmlinuz quiet splash ---\n  initrd /casper/initrd\n}\n"),
+	}, true)
+
+	buildSyntheticLinuxISO(t, omarchyISO, "OMARCHY_2026", "2026040112000000", map[string][]byte{
+		"arch/boot/x86_64/vmlinuz-linux":       []byte("OMARCHY-KERNEL"),
+		"arch/boot/x86_64/initramfs-linux.img": []byte("OMARCHY-INITRD"),
+		"boot/limine/limine.conf": []byte(
+			"/Omarchy\n" +
+				"  kernel_path: boot():/arch/boot/x86_64/vmlinuz-linux\n" +
+				"  module_path: boot():/arch/boot/x86_64/initramfs-linux.img\n" +
+				"  kernel_cmdline: archisobasedir=arch quiet splash\n",
+		),
+	}, false)
+
+	// 256 MiB virtual USB: 64 MiB ESP + 40 MiB Ubuntu + 2 MiB Omarchy -> ~149 MiB leftover for MYDATA FAT32.
+	const diskSize uint64 = 256 * 1024 * 1024
+	usbPath := filepath.Join(dir, "multiboot_data_usb.img")
+	usbFile, err := os.Create(usbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer usbFile.Close()
+	if err := usbFile.Truncate(int64(diskSize)); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := JobSpec{
+		ImagePaths: []string{ubuntuISO, omarchyISO},
+		Mode:       ModeMultiboot,
+		Multiboot: MultibootOptions{
+			MenuTheme:      "omarchy",
+			TimeoutSeconds: 15,
+			CreateDataPart: true,
+			DataPartLabel:  "MYDATA",
+		},
+	}
+	if err := WriteMultiboot(context.Background(), spec, usbFile, diskSize, 512, nil); err != nil {
+		t.Fatalf("WriteMultiboot with theme + data partition failed: %v", err)
+	}
+
+	parts, err := fs.ParseGPTPartitions(usbFile, int64(diskSize), 512)
+	if err != nil {
+		t.Fatalf("ParseGPTPartitions failed: %v", err)
+	}
+	if len(parts) != 4 {
+		t.Fatalf("expected 4 GPT partitions (ESP + 2 ISOs + MYDATA), got %d", len(parts))
+	}
+	if parts[3].Name != "MYDATA" || parts[3].TypeGUID != fs.GPTTypeBasicData {
+		t.Fatalf("unexpected shared data partition metadata: name=%q", parts[3].Name)
+	}
+
+	// Verify Partition 4 is a valid readable FAT32 filesystem.
+	dataOff := int64(parts[3].FirstLBA * 512)
+	dataLen := int64((parts[3].LastLBA - parts[3].FirstLBA + 1) * 512)
+	dfr, err := fs.OpenFATReader(io.NewSectionReader(usbFile, dataOff, dataLen), dataLen)
+	if err != nil {
+		t.Fatalf("shared data partition is not valid FAT32: %v", err)
+	}
+	if _, err := dfr.ReadAllFiles(1024 * 1024); err != nil {
+		t.Fatalf("failed reading shared FAT32 data partition: %v", err)
+	}
+
+	// Verify styled GRUB2 menu directives, Omarchy entry, Boot Options submenu, and Power Off.
+	espOff := int64(parts[0].FirstLBA * 512)
+	espLen := int64((parts[0].LastLBA - parts[0].FirstLBA + 1) * 512)
+	fr, err := fs.OpenFATReader(io.NewSectionReader(usbFile, espOff, espLen), espLen)
+	if err != nil {
+		t.Fatalf("OpenFATReader on ESP failed: %v", err)
+	}
+	espFiles, err := fr.ReadAllFiles(16 * 1024 * 1024)
+	if err != nil {
+		t.Fatalf("ReadAllFiles on ESP failed: %v", err)
+	}
+	lowerESP := make(map[string][]byte, len(espFiles))
+	for k, v := range espFiles {
+		lowerESP[strings.ToLower(k)] = v
+	}
+	menu := string(lowerESP["boot/grub/grub.cfg"])
+	for _, reqAsset := range []string{
+		"boot/grub/fonts/unicode.pf2",
+		"boot/grub/themes/cinderboot/theme.txt",
+		"boot/grub/themes/cinderboot/background.png",
+		"boot/grub/themes/cinderboot/menu_c.png",
+		"boot/grub/themes/cinderboot/select_w.png",
+	} {
+		if len(lowerESP[reqAsset]) == 0 {
+			t.Fatalf("missing graphical GRUB theme asset %q on ESP", reqAsset)
+		}
+	}
+	bgCfg, err := png.DecodeConfig(bytes.NewReader(lowerESP["boot/grub/themes/cinderboot/background.png"]))
+	if err != nil || bgCfg.Width != 1280 || bgCfg.Height != 720 {
+		t.Fatalf("expected valid 1280x720 background.png on ESP, got %dx%d err=%v", bgCfg.Width, bgCfg.Height, err)
+	}
+	for _, want := range []string{
+		"set pager=0",
+		"set timeout=15",
+		"set menu_color_highlight=black/cyan",
+		"search --no-floppy --fs-uuid --set=cinder_esp",
+		"if loadfont ($cinder_esp)/boot/grub/fonts/unicode.pf2; then",
+		"if insmod gfxterm; then",
+		"terminal_output gfxterm",
+		"if insmod png; then",
+		"if insmod gfxmenu; then",
+		"set theme=($cinder_esp)/boot/grub/themes/cinderboot/theme.txt",
+		"(OMARCHY)",
+		"Boot Options (Safe Graphics / Copy to RAM)",
+		"Safe Graphics (nomodeset)",
+		"Copy to RAM",
+		"copytoram=y",
+		"toram",
+		"Power Off",
+		"halt",
+	} {
+		if !strings.Contains(menu, want) {
+			t.Fatalf("generated grub.cfg missing %q:\n%s", want, menu)
+		}
+	}
+}
+
+func TestBuildGrubThemeAssetsValidPNGs(t *testing.T) {
+	for _, name := range []string{"cinder", "omarchy", "nord", "catppuccin", "gruvbox", "classic"} {
+		theme := ResolveMultibootTheme(name)
+		assets, err := buildGrubThemeAssets(theme, 20)
+		if err != nil {
+			t.Fatalf("buildGrubThemeAssets(%q) failed: %v", name, err)
+		}
+		if !strings.Contains(assets.ThemeTxt, `desktop-image: "background.png"`) ||
+			!strings.Contains(assets.ThemeTxt, `scrollbar_thumb = "select_*.png"`) ||
+			!strings.Contains(assets.ThemeTxt, `id = "__timeout__"`) {
+			t.Fatalf("unexpected theme.txt for %q:\n%s", name, assets.ThemeTxt)
+		}
+		// Keep theme.txt strictly printable ASCII so stripped .pf2 fonts never render missing-glyph boxes.
+		for i := 0; i < len(assets.ThemeTxt); i++ {
+			if assets.ThemeTxt[i] > 127 {
+				t.Fatalf("theme.txt for %q contains non-ASCII byte 0x%02x", name, assets.ThemeTxt[i])
+			}
+		}
+		if len(assets.Files) != 19 { // 1 background + 9 menu slices + 9 select slices
+			t.Fatalf("expected 19 PNG assets for %q, got %d", name, len(assets.Files))
+		}
+		for fname, data := range assets.Files {
+			cfg, err := png.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("asset %s for theme %q is not valid PNG: %v", fname, name, err)
+			}
+			if fname == "background.png" && (cfg.Width != 1280 || cfg.Height != 720) {
+				t.Fatalf("expected 1280x720 background for %q, got %dx%d", name, cfg.Width, cfg.Height)
+			}
+		}
+
+		noTimeout, err := buildGrubThemeAssets(theme, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(noTimeout.ThemeTxt, `id = "__timeout__"`) {
+			t.Fatalf("expected progress bar omitted when timeout=-1 for %q", name)
+		}
+	}
+}
+
+func TestWriteMultibootSkipsDataPartitionWhenSpaceSmallAndRespectsDisableExtraBoot(t *testing.T) {
+	dir := t.TempDir()
+	ubuntuISO := filepath.Join(dir, "ubuntu-24.04-desktop-amd64.iso")
+	buildSyntheticLinuxISO(t, ubuntuISO, "UBUNTU 24_04", "2024082716232600", map[string][]byte{
+		"casper/vmlinuz":     []byte("UBUNTU-KERNEL"),
+		"casper/initrd":      []byte("UBUNTU-INITRD"),
+		"boot/grub/grub.cfg": []byte("menuentry \"Ubuntu\" {\n  linux /casper/vmlinuz quiet splash ---\n  initrd /casper/initrd\n}\n"),
+	}, true)
+
+	// 120 MiB disk: 64 MiB ESP + 40 MiB ISO leaves ~15 MiB (< 64 MiB threshold) -> data partition skipped cleanly.
+	const diskSize uint64 = 120 * 1024 * 1024
+	usbPath := filepath.Join(dir, "small_multiboot.img")
+	usbFile, err := os.Create(usbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer usbFile.Close()
+	if err := usbFile.Truncate(int64(diskSize)); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawSkipMsg bool
+	spec := JobSpec{
+		ImagePaths: []string{ubuntuISO},
+		Mode:       ModeMultiboot,
+		Multiboot: MultibootOptions{
+			MenuTheme:        "gruvbox",
+			TimeoutSeconds:   -1,
+			CreateDataPart:   true,
+			DisableExtraBoot: true,
+		},
+	}
+	err = WriteMultiboot(context.Background(), spec, usbFile, diskSize, 512, func(ev ProgressEvent) {
+		if strings.Contains(ev.Message, "Skipping shared data partition") {
+			sawSkipMsg = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("WriteMultiboot failed: %v", err)
+	}
+	if !sawSkipMsg {
+		t.Fatalf("expected skip notice when remaining space < 64 MiB")
+	}
+
+	parts, err := fs.ParseGPTPartitions(usbFile, int64(diskSize), 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 partitions (ESP + ISO, no data part), got %d", len(parts))
+	}
+
+	espOff := int64(parts[0].FirstLBA * 512)
+	espLen := int64((parts[0].LastLBA - parts[0].FirstLBA + 1) * 512)
+	fr, err := fs.OpenFATReader(io.NewSectionReader(usbFile, espOff, espLen), espLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	espFiles, err := fr.ReadAllFiles(16 * 1024 * 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var menu string
+	for k, v := range espFiles {
+		if strings.EqualFold(k, "boot/grub/grub.cfg") {
+			menu = string(v)
+		}
+	}
+	if !strings.Contains(menu, "set timeout=-1") || !strings.Contains(menu, "set menu_color_highlight=black/brown") {
+		t.Fatalf("expected timeout=-1 and gruvbox highlight in grub.cfg:\n%s", menu)
+	}
+	if strings.Contains(menu, "Boot Options (Safe Graphics / Copy to RAM)") {
+		t.Fatalf("expected Boot Options submenu omitted when DisableExtraBoot=true:\n%s", menu)
 	}
 }

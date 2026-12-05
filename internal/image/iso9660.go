@@ -46,6 +46,7 @@ func OpenISO9660(r io.ReaderAt, totalSize int64) (*ISO9660Reader, error) {
 	var label, fsUUID string
 	var havePVD, haveJoliet, hasElTorito bool
 
+	// Sectors 0..15 are the sacred 32 KiB system area where hybrid bootloaders squat rent-free; ISO9660 descriptors finally show up at sector 16.
 	sec := make([]byte, isoSectorSize)
 	for lba := int64(16); lba < 64; lba++ {
 		if (lba+1)*isoSectorSize > totalSize {
@@ -62,7 +63,7 @@ func OpenISO9660(r io.ReaderAt, totalSize int64) (*ISO9660Reader, error) {
 			break
 		}
 		switch vdType {
-		case 0: // Boot Record
+		case 0: // Boot Record (El Torito — named after a Mexican restaurant in Irvine, somehow still the backbone of PC booting thirty years later)
 			if strings.HasPrefix(string(sec[7:39]), "EL TORITO SPECIFICATION") {
 				hasElTorito = true
 				elToritoCatLBA = binary.LittleEndian.Uint32(sec[71:75])
@@ -97,6 +98,7 @@ func OpenISO9660(r io.ReaderAt, totalSize int64) (*ISO9660Reader, error) {
 		size:               totalSize,
 		volumeLabel:        label,
 		fsUUID:             fsUUID,
+		// Prefer Rock Ridge over Joliet whenever present because Joliet caps paths at 64 chars and mangles POSIX filenames like a drunk woodchipper.
 		joliet:             haveJoliet && !haveRockRidge,
 		rockRidge:          haveRockRidge,
 		hasElTorito:        hasElTorito,

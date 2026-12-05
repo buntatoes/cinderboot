@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	// Magic Linux ioctl spells to bully the kernel into forgetting the old partition table and flushing its dirty little buffer cache.
 	linuxBLKRRPART = 0x125f
 	linuxBLKFLSBUF = 0x1261
 )
@@ -46,6 +47,7 @@ func ListRemovable(opts ListOptions) ([]Drive, error) {
 			continue
 		}
 
+		// Follow the sysfs symlink rabbit hole; if "/usb" isn't in the ancestry, this drive is staying the hell off our list.
 		isUSB := strings.Contains(realPath, "/usb")
 		if !isUSB {
 			continue
@@ -84,7 +86,7 @@ func ListRemovable(opts ListOptions) ([]Drive, error) {
 			Vendor:       readSysTrim(filepath.Join(sysDir, "device/vendor")),
 			Model:        readSysTrim(filepath.Join(sysDir, "device/model")),
 			Serial:       readSysTrim(filepath.Join(sysDir, "device/serial")),
-			SizeBytes:    sectors * 512, // Linux sysfs size is always in 512-byte sectors
+			SizeBytes:    sectors * 512, // Linux sysfs always counts 512-byte sectors even on 4K drives because backward compatibility is a haunted house nobody dares bulldoze.
 			SectorSize:   sectorSize,
 			BusType:      "USB",
 			Removable:    removable,

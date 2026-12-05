@@ -76,7 +76,7 @@
     gap: 8px;
     align-items: center;
   }
-  select, input[type="text"] {
+  select, input[type="text"], input[type="number"] {
     width: 100%;
     padding: 9px 11px;
     border-radius: 8px;
@@ -86,7 +86,7 @@
     font-size: 13.5px;
     outline: none;
   }
-  select:focus, input[type="text"]:focus { border-color: var(--accent); }
+  select:focus, input[type="text"]:focus, input[type="number"]:focus { border-color: var(--accent); }
   button {
     padding: 9px 14px;
     border-radius: 8px;
@@ -239,6 +239,56 @@
     margin: 10px 0 14px;
   }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .grub-preview {
+    margin-top: 10px;
+    padding: 12px 14px 10px;
+    border-radius: 10px;
+    background: #0b0c12;
+    border: 1px solid var(--card-border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .grub-preview .gp-title {
+    text-align: center;
+    font-weight: 700;
+    letter-spacing: 3px;
+    font-size: 11px;
+    margin-bottom: 2px;
+  }
+  .grub-preview .gp-sub {
+    text-align: center;
+    font-size: 9.5px;
+    letter-spacing: 0.8px;
+    margin-bottom: 8px;
+  }
+  .grub-preview .gp-box {
+    border-radius: 6px;
+    padding: 6px;
+    border: 1px solid #2c3044;
+  }
+  .grub-preview .gp-hi {
+    padding: 3px 8px;
+    border-radius: 4px;
+    display: block;
+    border-left: 3px solid #ff6b2b;
+    margin-bottom: 3px;
+  }
+  .grub-preview .gp-norm {
+    padding: 3px 8px;
+    display: block;
+  }
+  .grub-preview .gp-bar {
+    height: 4px;
+    border-radius: 999px;
+    margin-top: 8px;
+    overflow: hidden;
+  }
+  .grub-preview .gp-bar-fill {
+    height: 100%;
+    width: 62%;
+    border-radius: 999px;
+  }
   .hidden { display: none; }
 </style>
 </head>
@@ -310,6 +360,49 @@
     </label>
   </div>
 
+  <div class="card hidden" id="multibootCard">
+    <div class="card-title"><span>4. Multi-Distro Boot Menu &amp; Shared Storage</span></div>
+    <div class="grid2">
+      <div class="field">
+        <label for="mbTheme">UEFI Graphical Boot Menu Theme (gfxterm)</label>
+        <select id="mbTheme">
+          <option value="cinder">Cinder Ember</option>
+          <option value="omarchy">Omarchy (Tokyo Cyan)</option>
+          <option value="nord">Nord Frost</option>
+          <option value="catppuccin">Catppuccin Mauve</option>
+          <option value="gruvbox">Gruvbox Amber</option>
+          <option value="classic">Classic Slate</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="mbTimeout">Menu Timeout (1-300s, -1 = wait)</label>
+        <input type="number" id="mbTimeout" min="-1" max="300" value="30" />
+      </div>
+    </div>
+    <div class="grub-preview" id="mbThemePreview" aria-label="UEFI boot menu theme preview">
+      <div class="gp-title" id="mbPrevTitle">CINDERBOOT</div>
+      <div class="gp-sub" id="mbPrevSub">UEFI MULTI-DISTRO BOOT MANAGER</div>
+      <div class="gp-box" id="mbPrevBox">
+        <div class="gp-hi" id="mbPrevHi">Omarchy (OMARCHY)</div>
+        <div class="gp-norm" id="mbPrevNorm">Boot Options (Safe Graphics / Copy to RAM)</div>
+      </div>
+      <div class="gp-bar" id="mbPrevBar"><div class="gp-bar-fill" id="mbPrevBarFill"></div></div>
+    </div>
+    <label class="check">
+      <input type="checkbox" id="mbExtraBoot" checked />
+      Include Safe Graphics (nomodeset) &amp; Copy-to-RAM boot options submenu
+    </label>
+    <label class="check">
+      <input type="checkbox" id="mbCreateData" />
+      Format leftover USB space as a shared FAT32 storage partition
+    </label>
+    <div class="field" id="mbDataLabelRow" style="margin-top:8px;display:none;">
+      <label for="mbDataLabel">Shared Storage Volume Label (FAT32, max 11 chars)</label>
+      <input type="text" id="mbDataLabel" maxlength="11" value="CINDERDATA" placeholder="CINDERDATA" />
+      <div id="mbSpaceHint" style="font-size:11.5px;color:var(--muted);margin-top:4px;"></div>
+    </div>
+  </div>
+
   <div class="card" id="winCard">
     <div class="card-title"><span>4. Windows 10/11 Setup Customization (autounattend.xml)</span></div>
     <label class="check"><input type="checkbox" id="winBypassReq" /> Bypass TPM 2.0, Secure Boot, and 4 GB RAM requirements</label>
@@ -379,9 +472,77 @@ function getAllSelectedImages() {
   return list;
 }
 
+function isMultibootActive() {
+  return $("modeSelect").value === "multiboot" || extraImages.length > 0;
+}
+
+const GRUB_THEMES = {
+  cinder:     { bg: "radial-gradient(circle at 50% 0%, #2a1816, #0b0c12 72%)", card: "#181a26", border: "#2c3044", accent: "#ff6b2b", muted: "#98a0b5", hiBg: "#3b211c", hiFg: "#ffffff", normFg: "#e6e9f2" },
+  omarchy:    { bg: "radial-gradient(circle at 50% 0%, #17273b, #0b0d16 72%)", card: "#1a1e30", border: "#2f3756", accent: "#7dcfff", muted: "#7a86b6", hiBg: "#22304c", hiFg: "#ffffff", normFg: "#c0caf5" },
+  nord:       { bg: "radial-gradient(circle at 50% 0%, #344454, #1f242e 72%)", card: "#363e4d", border: "#4c566a", accent: "#88c0d0", muted: "#9aa5b8", hiBg: "#3d4e66", hiFg: "#eceff4", normFg: "#d8dee9" },
+  catppuccin: { bg: "radial-gradient(circle at 50% 0%, #2d2342, #11111b 72%)", card: "#26263a", border: "#45475a", accent: "#cba6f7", muted: "#a6adc8", hiBg: "#392e52", hiFg: "#ffffff", normFg: "#cdd6f4" },
+  gruvbox:    { bg: "radial-gradient(circle at 50% 0%, #3d3221, #1d2021 72%)", card: "#32302f", border: "#504945", accent: "#fabd2f", muted: "#bdae93", hiBg: "#4c3d28", hiFg: "#fbf1c7", normFg: "#ebdbb2" },
+  classic:    { bg: "radial-gradient(circle at 50% 0%, #22262e, #0c0d10 72%)", card: "#1d2026", border: "#3a404c", accent: "#d8dce4", muted: "#949caa", hiBg: "#343a46", hiFg: "#ffffff", normFg: "#d8dce4" }
+};
+
+function normalizedTimeout() {
+  const v = parseInt($("mbTimeout").value, 10);
+  if (Number.isNaN(v) || v === 0) return 30;
+  if (v < 0) return -1;
+  if (v > 300) return 300;
+  return v;
+}
+
+function updateMultibootUI() {
+  const active = isMultibootActive();
+  $("multibootCard").classList.toggle("hidden", !active);
+  $("winCard").classList.toggle("hidden", active);
+  $("mbDataLabelRow").style.display = $("mbCreateData").checked ? "block" : "none";
+
+  const pal = GRUB_THEMES[$("mbTheme").value] || GRUB_THEMES.cinder;
+  const prev = $("mbThemePreview");
+  prev.style.background = pal.bg;
+  prev.style.borderColor = pal.border;
+  $("mbPrevTitle").style.color = pal.accent;
+  $("mbPrevSub").style.color = pal.muted;
+  $("mbPrevBox").style.background = pal.card;
+  $("mbPrevBox").style.borderColor = pal.border;
+  const hi = $("mbPrevHi");
+  const norm = $("mbPrevNorm");
+  hi.style.background = pal.hiBg;
+  hi.style.color = pal.hiFg;
+  hi.style.borderLeftColor = pal.accent;
+  norm.style.color = pal.normFg;
+  const tout = normalizedTimeout();
+  $("mbPrevBar").style.display = tout > 0 ? "block" : "none";
+  $("mbPrevBar").style.background = pal.card;
+  $("mbPrevBarFill").style.background = pal.accent;
+  if (inspected && inspected.distro_badge) {
+    hi.textContent = inspected.file_name + " (" + inspected.distro_badge + ")";
+  } else {
+    hi.textContent = "Omarchy (OMARCHY)";
+  }
+
+  let totalBytes = inspected ? (inspected.size_bytes || 0) : 0;
+  for (const item of extraImages) totalBytes += item.size_bytes || 0;
+  const overhead = 64 * 1024 * 1024;
+  const drv = drives.find(d => d.device_path === $("driveSelect").value);
+  if (drv && drv.size_bytes > 0) {
+    const remaining = drv.size_bytes - (totalBytes + overhead);
+    if (remaining >= 64 * 1024 * 1024) {
+      $("mbSpaceHint").textContent = "Estimated shared FAT32 storage: ~" + formatBytesJS(remaining);
+    } else {
+      $("mbSpaceHint").textContent = "Less than 64 MiB left after ISOs — shared storage partition will be skipped.";
+    }
+  } else {
+    $("mbSpaceHint").textContent = "Remaining capacity after ISO partitions (requires at least 64 MiB free).";
+  }
+}
+
 function renderMultiList() {
   const box = $("multiList");
   box.replaceChildren();
+  updateMultibootUI();
   if (extraImages.length === 0) {
     box.className = "iso-list";
     return;
@@ -462,6 +623,7 @@ async function refreshDrives() {
         sel.appendChild(opt);
       }
     }
+    updateMultibootUI();
   } catch (e) {
     appendLog("Error listing drives: " + e.message);
   }
@@ -473,6 +635,7 @@ async function inspectImage() {
   if (!p) {
     badge.className = "badge";
     inspected = null;
+    updateMultibootUI();
     return;
   }
   try {
@@ -489,6 +652,7 @@ async function inspectImage() {
     inspected = null;
     badge.textContent = "Error: " + e.message;
     badge.className = "badge visible";
+    updateMultibootUI();
   }
 }
 
@@ -501,6 +665,11 @@ function setBusy(busy) {
   $("driveSelect").disabled = busy;
   $("imagePath").disabled = busy;
   $("modeSelect").disabled = busy;
+  $("mbTheme").disabled = busy;
+  $("mbTimeout").disabled = busy;
+  $("mbExtraBoot").disabled = busy;
+  $("mbCreateData").disabled = busy;
+  $("mbDataLabel").disabled = busy;
   $("cancelBtn").disabled = false;
   $("cancelBtn").textContent = "Cancel Flash";
   $("cancelBtn").classList.toggle("hidden", !busy);
@@ -509,6 +678,11 @@ function setBusy(busy) {
 
 $("refreshBtn").onclick = refreshDrives;
 $("includeFixed").onchange = refreshDrives;
+$("driveSelect").onchange = updateMultibootUI;
+$("modeSelect").onchange = updateMultibootUI;
+$("mbTheme").onchange = updateMultibootUI;
+$("mbTimeout").oninput = updateMultibootUI;
+$("mbCreateData").onchange = updateMultibootUI;
 $("inspectBtn").onclick = inspectImage;
 $("imagePath").addEventListener("change", inspectImage);
 
@@ -558,12 +732,21 @@ $("flashBtn").onclick = () => {
   if (allImgs.length === 0) { appendLog("Please select a boot image file first."); return; }
   const drv = drives.find(d => d.device_path === devPath);
   const modeVal = allImgs.length > 1 ? "multiboot" : $("modeSelect").value;
-  $("confirmDetails").textContent =
+  let details =
     "Device: " + (drv ? drv.display_label : devPath) + "\n" +
     (allImgs.length === 1
       ? ("Image:  " + allImgs[0] + "\n")
       : ("Images: " + allImgs.length + " Linux ISOs (Multiboot)\n  - " + allImgs.join("\n  - ") + "\n")) +
     "Mode:   " + modeVal;
+  if (modeVal === "multiboot") {
+    const tout = normalizedTimeout();
+    const toutText = tout < 0 ? "wait (no timeout)" : (tout + "s");
+    details += "\nMenu:   theme=" + $("mbTheme").value + ", timeout=" + toutText;
+    if ($("mbCreateData").checked) {
+      details += "\nData:   Shared FAT32 (" + ($("mbDataLabel").value.trim() || "CINDERDATA") + ")";
+    }
+  }
+  $("confirmDetails").textContent = details;
   $("confirmModal").classList.add("open");
 };
 
@@ -587,6 +770,13 @@ $("confirmProceed").onclick = async () => {
       disable_bitlocker: $("winNoBitlocker").checked,
       skip_privacy: $("winSkipPrivacy").checked,
       local_username: $("winUser").value.trim()
+    },
+    multiboot: {
+      menu_theme: $("mbTheme").value,
+      timeout_seconds: normalizedTimeout(),
+      create_data_part: $("mbCreateData").checked,
+      data_part_label: $("mbDataLabel").value.trim(),
+      disable_extra_boot: !$("mbExtraBoot").checked
     }
   };
   setBusy(true);

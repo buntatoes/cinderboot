@@ -18,7 +18,81 @@ import (
 	"github.com/buntatoes/cinderboot/internal/image"
 )
 
-const multibootESPSizeBytes uint64 = 64 * 1024 * 1024 // 64 MiB FAT32 EFI System Partition
+const (
+	multibootESPSizeBytes     uint64 = 64 * 1024 * 1024 // 64 MiB FAT32 EFI System Partition
+	multibootMinDataPartBytes uint64 = 64 * 1024 * 1024 // Minimum leftover space required to create a shared FAT32 data partition
+)
+
+// MultibootTheme defines a UEFI GRUB2 console color scheme using standard 16-color VGA/UEFI palette names.
+type MultibootTheme struct {
+	ID            string
+	Name          string
+	ColorNormal   string
+	ColorHigh     string
+	MenuNormal    string
+	MenuHighlight string
+}
+
+// ResolveMultibootTheme returns the GRUB2 color palette for a named theme, defaulting to "cinder".
+// GRUB2 only accepts the 8 dark VGA colors as backgrounds; feed it a bright background and half the UEFI consoles on Earth lose their damn minds.
+func ResolveMultibootTheme(name string) MultibootTheme {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "omarchy", "tokyo-night", "cyan":
+		return MultibootTheme{
+			ID:            "omarchy",
+			Name:          "Omarchy",
+			ColorNormal:   "light-gray/black",
+			ColorHigh:     "black/cyan",
+			MenuNormal:    "light-gray/black",
+			MenuHighlight: "black/cyan",
+		}
+	case "nord", "blue":
+		return MultibootTheme{
+			ID:            "nord",
+			Name:          "Nord",
+			ColorNormal:   "white/black",
+			ColorHigh:     "white/blue",
+			MenuNormal:    "white/black",
+			MenuHighlight: "white/blue",
+		}
+	case "catppuccin", "mauve":
+		return MultibootTheme{
+			ID:            "catppuccin",
+			Name:          "Catppuccin",
+			ColorNormal:   "light-gray/black",
+			ColorHigh:     "white/magenta",
+			MenuNormal:    "light-gray/black",
+			MenuHighlight: "white/magenta",
+		}
+	case "gruvbox", "amber":
+		return MultibootTheme{
+			ID:            "gruvbox",
+			Name:          "Gruvbox",
+			ColorNormal:   "light-gray/black",
+			ColorHigh:     "black/brown",
+			MenuNormal:    "light-gray/black",
+			MenuHighlight: "black/brown",
+		}
+	case "classic", "mono", "monochrome":
+		return MultibootTheme{
+			ID:            "classic",
+			Name:          "Classic",
+			ColorNormal:   "light-gray/black",
+			ColorHigh:     "black/light-gray",
+			MenuNormal:    "light-gray/black",
+			MenuHighlight: "black/light-gray",
+		}
+	default:
+		return MultibootTheme{
+			ID:            "cinder",
+			Name:          "Cinder Ember",
+			ColorNormal:   "light-gray/black",
+			ColorHigh:     "white/red",
+			MenuNormal:    "light-gray/black",
+			MenuHighlight: "white/red",
+		}
+	}
+}
 
 type multibootDistro struct {
 	path      string
@@ -100,6 +174,7 @@ func WriteMultiboot(
 	distros := make([]multibootDistro, 0, len(paths))
 	var totalISOBytes uint64
 	hostIdx := -1
+	var grubFont []byte
 
 	for idx, p := range paths {
 		if err := ctx.Err(); err != nil {
@@ -127,6 +202,9 @@ func WriteMultiboot(
 		}
 		efiBundle := image.ExtractISOEFIBundle(f, info.SizeBytes, isoReader)
 		profile := image.DetectLinuxBootWithEFI(isoReader, efiBundle.Files, info.FileName, isoReader.VolumeLabel(), isoReader.FSUUID())
+		if len(grubFont) == 0 {
+			grubFont = extractGrubFont(isoReader, efiBundle)
+		}
 		_ = f.Close()
 
 		d := multibootDistro{
@@ -172,7 +250,7 @@ func WriteMultiboot(
 		espLabel = "CINDERBOOT"
 	}
 
-	gptParts := make([]fs.GPTPartition, 0, len(distros)+1)
+	gptParts := make([]fs.GPTPartition, 0, len(distros)+2)
 	gptParts = append(gptParts, fs.GPTPartition{
 		TypeGUID:   fs.GPTTypeEFI,
 		UniqueGUID: fs.NewRandomGUID(),
@@ -207,6 +285,41 @@ func WriteMultiboot(
 		distros[i].partUUID = fs.FormatGUID(guid)
 		gptParts = append(gptParts, p)
 		nextLBA = last + 1
+	}
+
+	// Turn whatever empty wasteland is left after the last ISO into a usable FAT32 partition so your 128 GB stick isn't 90% wasted plastic.
+	var dataPart *fs.GPTPartition
+	dataLabel := sanitizeDataPartLabel(spec.Multiboot.DataPartLabel)
+	if spec.Multiboot.CreateDataPart {
+		minDataSecs := multibootMinDataPartBytes / sec
+		if nextLBA <= lastUsable && (lastUsable-nextLBA+1) >= minDataSecs {
+			dataFirst := nextLBA
+			dataLast := lastUsable
+			// Cap FAT32 partition sector count at uint32 max (2 TiB at 512-byte sectors) and align end down to 1 MiB when possible.
+			if dataLast-dataFirst+1 > 0xFFFFFFFF {
+				dataLast = dataFirst + 0xFFFFFFFF - 1
+			}
+			if dataLast > dataFirst+minDataSecs+alignSecs {
+				alignedLast := ((dataLast + 1) / alignSecs * alignSecs) - 1
+				if alignedLast >= dataFirst+minDataSecs-1 && alignedLast <= lastUsable {
+					dataLast = alignedLast
+				}
+			}
+			dp := fs.GPTPartition{
+				TypeGUID:   fs.GPTTypeBasicData,
+				UniqueGUID: fs.NewRandomGUID(),
+				FirstLBA:   dataFirst,
+				LastLBA:    dataLast,
+				Name:       dataLabel,
+			}
+			gptParts = append(gptParts, dp)
+			dataPart = &dp
+		} else if emit != nil {
+			emit(ProgressEvent{
+				Phase:   "prepare",
+				Message: "Skipping shared data partition: less than 64 MiB unallocated space remaining after ISO partitions",
+			})
+		}
 	}
 
 	if emit != nil {
@@ -250,7 +363,19 @@ func WriteMultiboot(
 		return fmt.Errorf("write .disk/info marker: %w", err)
 	}
 
-	menuCfg := generateMultibootGrubCfg(distros, espUUID)
+	// Install procedurally rendered GRUB2 graphical theme assets (PNG backdrop, 9-slice menu boxes, theme.txt)
+	// plus any extracted unicode.pf2 font so UEFI boots into a clean gfxterm UI with automatic console fallback.
+	theme := ResolveMultibootTheme(spec.Multiboot.MenuTheme)
+	timeout := normalizeMultibootTimeout(spec.Multiboot.TimeoutSeconds)
+	themeAssets, err := buildGrubThemeAssets(theme, timeout)
+	if err != nil {
+		return fmt.Errorf("build GRUB2 theme assets: %w", err)
+	}
+	if err := installGrubThemeAssets(ctx, fw, themeAssets, grubFont); err != nil {
+		return fmt.Errorf("install GRUB2 theme assets: %w", err)
+	}
+
+	menuCfg := generateMultibootGrubCfg(distros, espUUID, spec.Multiboot, len(grubFont) > 0)
 	if err := fw.WriteBytes("boot/grub/grub.cfg", []byte(menuCfg)); err != nil {
 		return fmt.Errorf("write /boot/grub/grub.cfg: %w", err)
 	}
@@ -353,14 +478,42 @@ func WriteMultiboot(
 		_ = srcFile.Close()
 	}
 
+	if dataPart != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dataBytes := (dataPart.LastLBA - dataPart.FirstLBA + 1) * sec
+		if emit != nil {
+			emit(ProgressEvent{
+				Phase:      "partition",
+				BytesDone:  totalWritten,
+				BytesTotal: totalISOBytes,
+				Percent:    99,
+				Message:    fmt.Sprintf("Formatting remaining %s as shared FAT32 storage (%s)...", device.FormatBytes(dataBytes), dataLabel),
+			})
+		}
+		dfw, err := fs.FormatFAT32(dst, int64(dataPart.FirstLBA*sec), dataBytes, sectorSize, dataLabel)
+		if err != nil {
+			return fmt.Errorf("format shared data partition (%s): %w", dataLabel, err)
+		}
+		if err := dfw.Close(); err != nil {
+			return fmt.Errorf("finalize shared data partition (%s): %w", dataLabel, err)
+		}
+	}
+
 	if emit != nil {
+		msg := fmt.Sprintf("Wrote %d Linux ISOs (%s)", len(distros), device.FormatBytes(totalWritten))
+		if dataPart != nil {
+			dataBytes := (dataPart.LastLBA - dataPart.FirstLBA + 1) * sec
+			msg += fmt.Sprintf(" + %s shared storage (%s)", device.FormatBytes(dataBytes), dataLabel)
+		}
 		emit(ProgressEvent{
 			Phase:      "flashing",
 			BytesDone:  totalWritten,
 			BytesTotal: totalISOBytes,
 			SpeedBPS:   tracker.speed(totalWritten),
 			Percent:    100,
-			Message:    fmt.Sprintf("Wrote %d Linux ISOs (%s)", len(distros), device.FormatBytes(totalWritten)),
+			Message:    msg,
 		})
 	}
 	return nil
@@ -444,11 +597,124 @@ func installDistroChainloadEFI(ctx context.Context, fw *fs.FAT32Writer, idx int,
 	return chainPath, nil
 }
 
-func generateMultibootGrubCfg(distros []multibootDistro, espUUID string) string {
+func normalizeMultibootTimeout(t int) int {
+	if t == 0 {
+		return 30
+	}
+	if t < 0 {
+		return -1
+	}
+	if t > 300 {
+		return 300
+	}
+	return t
+}
+
+func extractGrubFont(isoFS image.ImageFS, efiBundle image.EFIBundle) []byte {
+	const maxFontBytes = 4 * 1024 * 1024
+	var fallback []byte
+
+	// Check extracted EFI bundle first.
+	keys := make([]string, 0, len(efiBundle.Files))
+	for k := range efiBundle.Files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		lp := strings.ToLower(k)
+		if !strings.HasSuffix(lp, ".pf2") {
+			continue
+		}
+		data := efiBundle.Files[k]
+		if len(data) == 0 || len(data) > maxFontBytes {
+			continue
+		}
+		if strings.HasSuffix(lp, "/unicode.pf2") || lp == "unicode.pf2" {
+			return data
+		}
+		if len(fallback) == 0 {
+			fallback = data
+		}
+	}
+
+	// Scan ISO9660 tree for standard GRUB2 .pf2 fonts.
+	if isoFS != nil {
+		var bestPath, anyPath string
+		_ = isoFS.Walk(func(e image.Entry) error {
+			if e.IsDir || e.Size == 0 || e.Size > maxFontBytes {
+				return nil
+			}
+			lp := strings.ToLower(strings.TrimPrefix(e.Path, "/"))
+			if !strings.HasSuffix(lp, ".pf2") {
+				return nil
+			}
+			if strings.HasSuffix(lp, "/unicode.pf2") || lp == "unicode.pf2" {
+				if bestPath == "" {
+					bestPath = e.Path
+				}
+			} else if anyPath == "" {
+				anyPath = e.Path
+			}
+			return nil
+		})
+		chosen := bestPath
+		if chosen == "" {
+			chosen = anyPath
+		}
+		if chosen != "" {
+			if rc, _, err := isoFS.Open(chosen); err == nil {
+				data, rErr := io.ReadAll(io.LimitReader(rc, maxFontBytes))
+				_ = rc.Close()
+				if rErr == nil && len(data) > 0 {
+					return data
+				}
+			}
+		}
+	}
+	return fallback
+}
+
+func installGrubThemeAssets(ctx context.Context, fw *fs.FAT32Writer, assets grubThemeAssets, fontBytes []byte) error {
+	const themeDir = "boot/grub/themes/cinderboot"
+	if err := fw.WriteBytes(themeDir+"/theme.txt", []byte(assets.ThemeTxt)); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(assets.Files))
+	for name := range assets.Files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data := assets.Files[name]
+		if err := fw.WriteFileCtx(ctx, themeDir+"/"+name, bytes.NewReader(data), uint64(len(data)), nil); err != nil {
+			return err
+		}
+	}
+	if len(fontBytes) > 0 {
+		if err := fw.WriteFileCtx(ctx, "boot/grub/fonts/unicode.pf2", bytes.NewReader(fontBytes), uint64(len(fontBytes)), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func generateMultibootGrubCfg(distros []multibootDistro, espUUID string, opts MultibootOptions, hasFont bool) string {
+	theme := ResolveMultibootTheme(opts.MenuTheme)
+	timeout := normalizeMultibootTimeout(opts.TimeoutSeconds)
+
 	var b strings.Builder
 	b.WriteString("# Generated by Cinderboot Multi-Distro UEFI Boot Manager\n")
-	b.WriteString("set timeout=30\n")
+	fmt.Fprintf(&b, "# Menu theme: %s\n", theme.Name)
+	b.WriteString("set pager=0\n")
+	fmt.Fprintf(&b, "set timeout=%d\n", timeout)
 	b.WriteString("set default=0\n")
+	fmt.Fprintf(&b, "set color_normal=%s\n", theme.ColorNormal)
+	fmt.Fprintf(&b, "set color_highlight=%s\n", theme.ColorHigh)
+	fmt.Fprintf(&b, "set menu_color_normal=%s\n", theme.MenuNormal)
+	fmt.Fprintf(&b, "set menu_color_highlight=%s\n", theme.MenuHighlight)
 	b.WriteString("insmod all_video\n")
 	b.WriteString("insmod part_gpt\n")
 	b.WriteString("insmod fat\n")
@@ -457,12 +723,41 @@ func generateMultibootGrubCfg(distros []multibootDistro, espUUID string) string 
 	b.WriteString("insmod search_label\n")
 	b.WriteString("insmod chain\n\n")
 
+	// Pin the ESP root explicitly by UUID so graphical assets load reliably even if a distro's
+	// signed grubx64.efi carries an embedded (memdisk) $prefix.
+	if espUUID != "" {
+		fmt.Fprintf(&b, "search --no-floppy --fs-uuid --set=cinder_esp %s\n", espUUID)
+	} else {
+		b.WriteString("set cinder_esp=$root\n")
+	}
+	b.WriteString("set cinder_gfx_ok=0\n")
+	if hasFont {
+		b.WriteString("if loadfont ($cinder_esp)/boot/grub/fonts/unicode.pf2; then\n")
+		b.WriteString("    set cinder_gfx_ok=1\n")
+		b.WriteString("elif loadfont unicode; then\n")
+		b.WriteString("    set cinder_gfx_ok=1\n")
+		b.WriteString("fi\n")
+	} else {
+		b.WriteString("if loadfont unicode; then\n")
+		b.WriteString("    set cinder_gfx_ok=1\n")
+		b.WriteString("fi\n")
+	}
+	b.WriteString("if [ \"$cinder_gfx_ok\" = \"1\" ]; then\n")
+	b.WriteString("    set gfxmode=auto\n")
+	b.WriteString("    set gfxpayload=keep\n")
+	b.WriteString("    if insmod gfxterm; then\n")
+	b.WriteString("        terminal_output gfxterm\n")
+	b.WriteString("        if insmod png; then\n")
+	b.WriteString("            if insmod gfxmenu; then\n")
+	b.WriteString("                set theme=($cinder_esp)/boot/grub/themes/cinderboot/theme.txt\n")
+	b.WriteString("            fi\n")
+	b.WriteString("        fi\n")
+	b.WriteString("    fi\n")
+	b.WriteString("fi\n\n")
+
 	for i, d := range distros {
 		partNum := i + 2
-		title := sanitizeGrubTitle(d.profile.DisplayName)
-		if d.profile.Family != image.DistroGeneric {
-			title = fmt.Sprintf("%s (%s)", title, strings.ToUpper(string(d.profile.Family)))
-		}
+		title := formatDistroMenuTitle(d.profile)
 		fmt.Fprintf(&b, "menuentry \"%s\" {\n", title)
 		writePartitionSearch(&b, d.profile.FSUUID, d.profile.VolumeLabel, d.profile.KernelPath, partNum)
 
@@ -479,6 +774,46 @@ func generateMultibootGrubCfg(distros []multibootDistro, espUUID string) string 
 			fmt.Fprintf(&b, "    chainloader %s\n", d.chainEFI)
 		}
 		b.WriteString("}\n\n")
+	}
+
+	// Provide troubleshooting and RAM-boot variants when kernel/initrd paths were resolved.
+	if !opts.DisableExtraBoot {
+		hasExtra := false
+		for _, d := range distros {
+			if d.profile.KernelPath != "" {
+				hasExtra = true
+				break
+			}
+		}
+		if hasExtra {
+			b.WriteString("submenu \"Boot Options (Safe Graphics / Copy to RAM)\" {\n")
+			for i, d := range distros {
+				if d.profile.KernelPath == "" {
+					continue
+				}
+				partNum := i + 2
+				baseTitle := sanitizeGrubTitle(d.profile.DisplayName)
+				safeArgs := d.profile.BuildSafeGraphicsArgs(d.partUUID)
+				fmt.Fprintf(&b, "    menuentry \"%s - Safe Graphics (nomodeset)\" {\n", baseTitle)
+				writePartitionSearchIndented(&b, "        ", d.profile.FSUUID, d.profile.VolumeLabel, d.profile.KernelPath, partNum)
+				fmt.Fprintf(&b, "        linux %s %s\n", d.profile.KernelPath, safeArgs)
+				if len(d.profile.InitrdPaths) > 0 {
+					fmt.Fprintf(&b, "        initrd %s\n", strings.Join(d.profile.InitrdPaths, " "))
+				}
+				b.WriteString("    }\n")
+
+				if ramArgs, ok := d.profile.BuildCopyToRAMArgs(d.partUUID); ok {
+					fmt.Fprintf(&b, "    menuentry \"%s - Copy to RAM\" {\n", baseTitle)
+					writePartitionSearchIndented(&b, "        ", d.profile.FSUUID, d.profile.VolumeLabel, d.profile.KernelPath, partNum)
+					fmt.Fprintf(&b, "        linux %s %s\n", d.profile.KernelPath, ramArgs)
+					if len(d.profile.InitrdPaths) > 0 {
+						fmt.Fprintf(&b, "        initrd %s\n", strings.Join(d.profile.InitrdPaths, " "))
+					}
+					b.WriteString("    }\n")
+				}
+			}
+			b.WriteString("}\n\n")
+		}
 	}
 
 	// Provide native UEFI chainloader submenu for mixed-vendor Secure Boot compatibility.
@@ -505,20 +840,49 @@ func generateMultibootGrubCfg(distros []multibootDistro, espUUID string) string 
 	}
 
 	b.WriteString("menuentry \"UEFI Firmware Settings\" {\n    fwsetup\n}\n\n")
-	b.WriteString("menuentry \"Reboot\" {\n    reboot\n}\n")
+	b.WriteString("menuentry \"Reboot\" {\n    reboot\n}\n\n")
+	b.WriteString("menuentry \"Power Off\" {\n    halt\n}\n")
 	return b.String()
 }
 
-func writePartitionSearch(b *strings.Builder, fsUUID, label, kernelPath string, gptPartNum int) {
-	if fsUUID != "" {
-		fmt.Fprintf(b, "    search --no-floppy --fs-uuid --set=root %s\n", fsUUID)
-	} else if label != "" {
-		fmt.Fprintf(b, "    search --no-floppy --label --set=root \"%s\"\n", sanitizeGrubTitle(label))
-	} else if kernelPath != "" {
-		fmt.Fprintf(b, "    search --no-floppy --file --set=root \"%s\"\n", sanitizeGrubTitle(kernelPath))
-	} else {
-		fmt.Fprintf(b, "    set root=(hd0,gpt%d)\n", gptPartNum)
+func formatDistroMenuTitle(p image.LinuxBootProfile) string {
+	title := sanitizeGrubTitle(p.DisplayName)
+	badge := p.BadgeLabel()
+	if badge != "" && !strings.EqualFold(title, badge) {
+		return fmt.Sprintf("%s (%s)", title, badge)
 	}
+	return title
+}
+
+func writePartitionSearch(b *strings.Builder, fsUUID, label, kernelPath string, gptPartNum int) {
+	writePartitionSearchIndented(b, "    ", fsUUID, label, kernelPath, gptPartNum)
+}
+
+func writePartitionSearchIndented(b *strings.Builder, indent, fsUUID, label, kernelPath string, gptPartNum int) {
+	if fsUUID != "" {
+		fmt.Fprintf(b, "%ssearch --no-floppy --fs-uuid --set=root %s\n", indent, fsUUID)
+	} else if label != "" {
+		fmt.Fprintf(b, "%ssearch --no-floppy --label --set=root \"%s\"\n", indent, sanitizeGrubTitle(label))
+	} else if kernelPath != "" {
+		fmt.Fprintf(b, "%ssearch --no-floppy --file --set=root \"%s\"\n", indent, sanitizeGrubTitle(kernelPath))
+	} else {
+		fmt.Fprintf(b, "%sset root=(hd0,gpt%d)\n", indent, gptPartNum)
+	}
+}
+
+func sanitizeDataPartLabel(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 11; i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "CINDERDATA"
+	}
+	return b.String()
 }
 
 func sanitizeGrubTitle(s string) string {

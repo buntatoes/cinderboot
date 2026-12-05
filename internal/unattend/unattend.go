@@ -43,6 +43,7 @@ func Generate(o Options) ([]byte, error) {
 		))
 	}
 
+	// Politely inform Windows 11's LabConfig registry keys that yes, this perfectly fine PC actually is allowed to boot an OS.
 	if o.BypassRequirements {
 		addPE("Bypass TPM 2.0 Check", `reg add "HKLM\SYSTEM\Setup\LabConfig" /v BypassTPMCheck /t REG_DWORD /d 1 /f`)
 		addPE("Bypass Secure Boot Check", `reg add "HKLM\SYSTEM\Setup\LabConfig" /v BypassSecureBootCheck /t REG_DWORD /d 1 /f`)
@@ -63,6 +64,7 @@ func Generate(o Options) ([]byte, error) {
 		))
 	}
 
+	// BypassNRO: because creating a local user account shouldn't require signing over your soul and a phone number to the cloud.
 	if o.BypassMSA {
 		addSpec("Allow Local Account (BypassNRO)", `reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f`)
 	}
