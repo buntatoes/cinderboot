@@ -3,12 +3,12 @@
 
   # Cinderboot
 
-  Modern, **zero-dependency** bootable USB creator for **Linux and Windows** — built from scratch in pure Go standard library (**GPL-3.0**).
+  Cross-platform bootable USB creator for **Linux and Windows** — rewritten from scratch in **[H](https://github.com/buntatoes/h-lang)** (**GPL-3.0**).
 
   <p>
     <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/badge/release-v0.0.7-orange" alt="Release" /></a>
-    <a href="https://github.com/buntatoes/cinderboot/releases"><img src="https://img.shields.io/github/downloads/buntatoes/cinderboot/total?color=brightgreen&label=downloads" alt="Downloads" /></a>
-    <img src="https://img.shields.io/badge/dependencies-0%20(Go%20stdlib)-brightgreen" alt="Zero Dependencies" />
+    <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/github/downloads/buntatoes/cinderboot/total?color=brightgreen&label=downloads" alt="Downloads" /></a>
+    <img src="https://img.shields.io/badge/language-H-brightgreen" alt="Written in H" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0" /></a>
   </p>
@@ -16,15 +16,15 @@
 
 ## Why Cinderboot?
 
-- **vs. Rufus**: Rufus is outdated, legacy Win32, and **Windows-only**. Cinderboot is a clean, modern, cross-platform replacement that runs identically on **Linux and Windows**, includes its own pure-Go GPT/FAT32/UDF/ISO9660/WIM-split engine, and boots Windows 10/11 USBs natively under strict UEFI Secure Boot with zero third-party bootloader blobs.
-- **vs. Balena Etcher**: Etcher is a slow, bloated Electron wrapper with telemetry baggage and no Windows ISO or customization support. Cinderboot is a single lightweight static binary (~7 MB), streams at full USB speed with SHA-256 verification, and handles both Linux ISOs and Windows 10/11 ISOs (`autounattend.xml` customization included).
+- **vs. Rufus**: Rufus is **Windows-only**. Cinderboot runs on both **Linux and Windows**, implements its own GPT, FAT32, UDF 1.02, ISO9660/Rock Ridge/Joliet, WIM splitter, compression (DEFLATE/gzip/bzip2/ZIP), and PNG/GRUB2 theme engine in H, and creates UEFI Secure Boot Windows 10/11 USB drives with zero third-party bootloader blobs.
+- **vs. Balena Etcher**: Etcher ships a large Electron runtime without Windows ISO or multiboot support. Cinderboot compiles to a compact native binary (~580 KB on Linux, ~700 KB on Windows) with SHA-256 read-back verification, Linux multi-distro UEFI multiboot, and Windows 10/11 ISO support (`autounattend.xml` customization included).
 
 ## Highlights
 
-- **Zero External Dependencies**: Pure Go standard library (`CGO_ENABLED=0`), no Electron, no runtime frameworks, and no `ntfs-3g`, `wimlib`, `7z`, or `mkfs.*` required.
-- **Windows 10/11 & Linux ISOs**: Direct raw streaming for hybrid Linux ISOs / `.img` / `.gz` / `.bz2` / `.zip`, plus pure-Go UDF 1.02 reading, lossless >4 GiB `install.wim` → `.swm` splitting for Secure Boot FAT32, and optional `autounattend.xml` tweaks (TPM/Secure Boot/RAM bypass, local account `BypassNRO`, BitLocker off, skip OOBE privacy).
-- **Safe & Resilient**: Strictly filters for removable USB drives, blocks internal/OS disks, recovers automatically from transient USB I/O stalls, escalates privileges only during flashing (`pkexec` / UAC), and supports SHA-256 read-back verification.
-- **Desktop UI + CLI in One Binary**: Launch `cinderboot` for the desktop UI, or use `list`, `inspect`, `flash`, and `verify` from any terminal.
+- **Written in H with Zero Third-Party Packages**: Built with the [H compiler (`h-lang`)](https://github.com/buntatoes/h-lang) plus small C OS syscall shims (`native/cb_os_linux.c`, `native/cb_os_win32.c`). Links only standard OS libraries (`libc`/`libm` on Linux, Win32/UCRT DLLs on Windows) — no Electron, no runtime frameworks, and no `ntfs-3g`, `wimlib`, `7z`, or `mkfs.*` required.
+- **Windows 10/11 & Linux ISOs**: Direct raw streaming for hybrid Linux ISOs / `.img` / `.gz` / `.bz2` / `.zip`, multi-distro Linux UEFI multiboot with themed GRUB2 menus, plus UDF 1.02 reading, lossless >4 GiB `install.wim` → `.swm` splitting for FAT32, and optional `autounattend.xml` tweaks (TPM/Secure Boot/RAM bypass, local account `BypassNRO`, BitLocker off, skip OOBE privacy).
+- **Safe & Resilient**: Strictly filters for removable USB drives, blocks internal/OS disks, recovers automatically from transient USB I/O stalls, escalates privileges only during flashing (`pkexec`/`sudo` on Linux, UAC on Windows), and supports SHA-256 read-back verification.
+- **Desktop UI + CLI in One Binary**: Launch `cinderboot` for the local loopback desktop UI, or use `list`, `inspect`, `flash`, and `verify` from any terminal.
 
 ## Quick Start
 
@@ -49,15 +49,17 @@ cinderboot flash --image /path/to/Win11.iso --device /dev/sdX --win-bypass-req -
 
 ## Build from Source
 
-Requires only **Go 1.24+**:
+Requires the [H toolchain (`h-lang`)](https://github.com/buntatoes/h-lang) and a C11 compiler (`cc`; plus `x86_64-w64-mingw32-gcc` and the H Windows runtime archive for Windows cross-builds):
 ```bash
+make check
 make test
 make package
+make build-windows
 ```
 
 ## Contributing & Security
 
-- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor notice, zero-dependency policy, and PR guidelines.
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor notice, dependency policy, and PR guidelines.
 - **Security**: Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/buntatoes/cinderboot/security/advisories/new) (see [SECURITY.md](SECURITY.md)).
 
 ## License

@@ -70,8 +70,19 @@ def should_skip_block_name(name: String) -> Bool
   str.starts_with(name, "loop") or str.starts_with(name, "ram") or str.starts_with(name, "dm-") or str.starts_with(name, "zram") or str.starts_with(name, "sr") or str.starts_with(name, "md") or str.starts_with(name, "nbd") or str.starts_with(name, "fd")
 end
 
+# Stream-read a file until EOF without relying on seek/st_size, which fails on
+# Linux sysfs (reports 4096 bytes for short attributes) and procfs (reports 0).
+def read_virtual_text(p: String) -> String?
+  match fs.read_bytes(p)
+  when .ok(bytes)
+    return bytes.as_slice.to_string
+  when .err(_)
+    return nil
+  end
+end
+
 def read_sys_trim(p: String) -> String
-  raw = fs.read_file(p)
+  raw = read_virtual_text(p)
   if raw == nil
     return ""
   end
@@ -129,7 +140,7 @@ end
 
 def read_proc_mounts(p: String) -> Array[ProcMount]
   out = Array[ProcMount].new()
-  txt = fs.read_file(p)
+  txt = read_virtual_text(p)
   if txt == nil
     return out
   end

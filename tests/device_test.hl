@@ -96,3 +96,12 @@ def test_format_bytes_and_display_label() -> Void
   test.assert_eq_str(usb.display_label(), "SanDisk Ultra Fit (32.00 GiB) [/dev/sdb]", "display_label format")
   test.assert_eq_bool(device.is_windows(), false, "Linux host detected")
 end
+
+def test_read_virtual_procfs_and_sysfs() -> Void
+  if !device.is_windows()
+    mounts = device.read_proc_mounts("/proc/mounts")
+    test.assert(mounts.len > 0, "/proc/mounts returns active mount entries")
+    ostype = device.read_sys_trim("/proc/sys/kernel/ostype")
+    test.assert_eq_str(ostype, "Linux", "virtual sysctl/sysfs file reads trimmed content")
+  end
+end

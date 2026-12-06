@@ -2,8 +2,6 @@
 /dist/
 /build/
 /bin/
-/h/dist/
-/h/build/
 *.exe
 *.tar.gz
 *.zip
