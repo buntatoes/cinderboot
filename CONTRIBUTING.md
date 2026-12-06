@@ -36,7 +36,7 @@ make build-windows
 - [ ] `make check` and `make test` pass with zero warnings or failures.
 - [ ] `make build-linux` and `make build-windows` (or `make build-windows-obj`) succeed cleanly.
 - [ ] Zero third-party dependencies added.
-- [ ] New `.hl` files include `# SPDX-License-Identifier: GPL-3.0-only` (and `.c` shims `/* SPDX-License-Identifier: GPL-3.0-only */`).
+- [ ] New `.hln` files include `# SPDX-License-Identifier: GPL-3.0-only` (and `.c` shims `/* SPDX-License-Identifier: GPL-3.0-only */`).
 - [ ] Diff contains no personal paths, local usernames, or sensitive data.
 
 ## Security Issues

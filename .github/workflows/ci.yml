@@ -31,8 +31,8 @@ jobs:
           mkdir -p ../h-lang/build-win/lib
           HLC=../h-lang/build/bin/hlc
           TGT=x86_64-pc-windows-gnu
-          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_gc.hl -o ../h-lang/build-win/lib/hl_gc.obj
-          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_runtime.hl -o ../h-lang/build-win/lib/hl_runtime_core.obj
+          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_gc.hln -o ../h-lang/build-win/lib/hl_gc.obj
+          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_runtime.hln -o ../h-lang/build-win/lib/hl_runtime_core.obj
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_os_win32.c -o ../h-lang/build-win/lib/hl_os_win32.obj
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_tls.c -o ../h-lang/build-win/lib/hl_tls_win32.obj
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_ffi.c -o ../h-lang/build-win/lib/hl_ffi_win32.obj

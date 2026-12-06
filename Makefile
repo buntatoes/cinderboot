@@ -41,13 +41,13 @@ test: native-linux
 	$(HLC) test tests $(BUILD_DIR)/cb_os_linux.o
 
 build-linux: native-linux | $(DIST_DIR)
-	$(HLC) build src/main.hl $(BUILD_DIR)/cb_os_linux.o -O2 -o $(DIST_DIR)/cinderboot
+	$(HLC) build src/main.hln $(BUILD_DIR)/cb_os_linux.o -O2 -o $(DIST_DIR)/cinderboot
 
 build-windows-obj: | $(BUILD_DIR)
-	$(HLC) build -c --target x86_64-pc-windows-msvc -O2 src/main.hl -o $(BUILD_DIR)/cinderboot_win64.obj
+	$(HLC) build -c --target x86_64-pc-windows-msvc -O2 src/main.hln -o $(BUILD_DIR)/cinderboot_win64.obj
 
 build-windows: native-windows | $(DIST_DIR)
-	$(HLC) build --target x86_64-pc-windows-gnu --runtime $(WIN_RUNTIME) src/main.hl $(BUILD_DIR)/cb_os_win32.obj -lshell32 -lcomdlg32 -ladvapi32 -O2 -o $(DIST_DIR)/cinderboot-v$(VERSION)-win64.exe
+	$(HLC) build --target x86_64-pc-windows-gnu --runtime $(WIN_RUNTIME) src/main.hln $(BUILD_DIR)/cb_os_win32.obj -lshell32 -lcomdlg32 -ladvapi32 -O2 -o $(DIST_DIR)/cinderboot-v$(VERSION)-win64.exe
 
 package: build-linux
 	rm -rf $(DIST_DIR)/cinderboot-linux-x86_64
