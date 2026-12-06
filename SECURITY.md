@@ -6,8 +6,8 @@ Only the latest published release of **Cinderboot** receives security updates an
 
 | Version | Supported |
 | ------- | --------- |
-| Latest (`v0.0.x`) | Yes |
-| Older releases | No |
+| Latest (`v0.x.x`) | Yes |
+| Older releases ( `v0.0.x`) | No |
 
 ## Reporting a Vulnerability
 
