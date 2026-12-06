@@ -33,6 +33,7 @@ extern "C" def cb_win_device_io_control(
   out_len: U32,
   bytes_ret: Ptr[U32]
 ) -> I32
+extern "C" def cb_win_find_disk_volumes(disk_number: U32, out_buf: Ptr[U8], cap: Usize) -> I32
 
 const ioctl_storage_query_property: U32 = 0x002D1400
 const ioctl_disk_get_drive_geometry_ex: U32 = 0x000700A0
@@ -156,21 +157,46 @@ def read_proc_mounts(p: String) -> Array[ProcMount]
   out
 end
 
-def is_device_or_partition(mounted_dev: String, base_dev: String) -> Bool
+def match_device_or_partition_literal(mounted_dev: String, base_dev: String) -> Bool
   if mounted_dev == base_dev
     return true
   end
-  if !str.starts_with(mounted_dev, base_dev)
+  if base_dev.len == 0 or !str.starts_with(mounted_dev, base_dev)
     return false
   end
   rest = mounted_dev.slice(base_dev.len, mounted_dev.len).to_string
   if rest.len == 0
     return true
   end
-  if rest[0] == 112 and rest.len > 1 and rest[1] >= 48 and rest[1] <= 57
-    return true
+  last_base = base_dev[base_dev.len - 1]
+  ends_in_digit = last_base >= 48 and last_base <= 57
+  if ends_in_digit
+    return rest[0] == 112 and rest.len > 1 and rest[1] >= 48 and rest[1] <= 57
   end
   rest[0] >= 48 and rest[0] <= 57
+end
+
+def resolve_dev_path_linux(p: String) -> String
+  if !is_windows() and str.starts_with(p, "/")
+    match fs.realpath(p)
+    when .ok(rp)
+      return rp
+    when .err(_)
+    end
+  end
+  p
+end
+
+def is_device_or_partition(mounted_dev: String, base_dev: String) -> Bool
+  if match_device_or_partition_literal(mounted_dev, base_dev)
+    return true
+  end
+  if is_windows() or !str.starts_with(mounted_dev, "/")
+    return false
+  end
+  rm = resolve_dev_path_linux(mounted_dev)
+  rb = resolve_dev_path_linux(base_dev)
+  match_device_or_partition_literal(rm, rb)
 end
 
 def mounts_for_device(mounts: Array[ProcMount], base_dev: String) -> Array[String]
@@ -295,7 +321,7 @@ end
 
 class WinDiskLetterMap
   letters_by_disk: Array[Array[String]]
-  sys_disk: U32
+  sys_disks: Array[U32]
 
   def initialize()
     @letters_by_disk = Array[Array[String]].new()
@@ -304,7 +330,44 @@ class WinDiskLetterMap
       @letters_by_disk.push(Array[String].new())
       i += 1
     end
-    @sys_disk = 0xFFFFFFFF
+    @sys_disks = Array[U32].new()
+  end
+
+  def mark_sys_disk(dnum: U32) -> Void
+    i: Usize = 0
+    while i < @sys_disks.len
+      if @sys_disks[i] == dnum
+        return
+      end
+      i += 1
+    end
+    @sys_disks.push(dnum)
+  end
+
+  def is_sys_disk(dnum: U32) -> Bool
+    i: Usize = 0
+    while i < @sys_disks.len
+      if @sys_disks[i] == dnum
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def add_letter(dnum: U32, letter: String) -> Void
+    if dnum >= 64
+      return
+    end
+    list = @letters_by_disk[dnum.to_usize]
+    i: Usize = 0
+    while i < list.len
+      if list[i] == letter
+        return
+      end
+      i += 1
+    end
+    list.push(letter)
   end
 end
 
@@ -320,20 +383,31 @@ def win_read_cstr(buf: Slice[U8], off: U32) -> String
   str.trim(buf.slice(start, stop).to_string)
 end
 
+def win_drive_prefix_upper(p: String?) -> String
+  if p == nil or p.len < 2
+    return ""
+  end
+  t = str.trim(p)
+  if t.len >= 2 and t[1] == 58
+    return str.to_upper(t.slice(0, 2).to_string)
+  end
+  str.to_upper(dtype.trim_right_slashes(t))
+end
+
 def win_map_drive_letters() -> WinDiskLetterMap
   m = WinDiskLetterMap.new()
-  sys_env = env.get("SystemDrive")
-  sys_drive = "C:"
-  if sys_env != nil and sys_env.len > 0
-    sys_drive = str.to_upper(dtype.trim_right_slashes(sys_env))
+  sys_drive = win_drive_prefix_upper(env.get("SystemDrive"))
+  if sys_drive.len == 0
+    sys_drive = "C:"
   end
+  sys_root_drive = win_drive_prefix_upper(env.get("SystemRoot"))
 
   mask = cb_win_get_logical_drives()
   if mask == 0
     return m
   end
 
-  buf = Heap.alloc_slice[U8](512)
+  buf = Heap.alloc_slice[U8](4096)
   defer Heap.free_slice(buf)
   alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -348,18 +422,23 @@ def win_map_drive_letters() -> WinDiskLetterMap
         with_arena(32) do |a|
           br = a.alloc[U32]()
           br.* = 0
-          rc = cb_win_device_io_control(h, ioctl_volume_get_volume_disk_extents, nil, 0, buf.ptr, 512, br)
+          rc = cb_win_device_io_control(h, ioctl_volume_get_volume_disk_extents, nil, 0, buf.ptr, 4096, br)
           _ = cb_win_close_handle(h)
           if rc == 0 and br.* >= 16
             cnt = binary.get_u32_le(buf, 0)
-            if cnt > 0
-              dnum = binary.get_u32_le(buf, 8)
-              if dnum < 64
-                m.letters_by_disk[dnum.to_usize].push(letter)
+            is_sys_vol = str.to_upper(letter) == sys_drive or (sys_root_drive.len > 0 and str.to_upper(letter) == sys_root_drive)
+            ei: U32 = 0
+            while ei < cnt
+              off = 8 + ei.to_usize * 24
+              if off + 4 > br.*.to_usize
+                break
               end
-              if str.to_upper(letter) == sys_drive
-                m.sys_disk = dnum
+              dnum = binary.get_u32_le(buf, off)
+              m.add_letter(dnum, letter)
+              if is_sys_vol
+                m.mark_sys_disk(dnum)
               end
+              ei += 1
             end
           end
         end
@@ -376,11 +455,11 @@ def list_removable_windows(opts: ListOptions) -> Result[Array[Drive], String]
   qbuf = StaticArray[U8, 12].zero()
   desc_buf = Heap.alloc_slice[U8](1024)
   defer Heap.free_slice(desc_buf)
-  geom_buf = StaticArray[U8, 64].zero()
+  geom_buf = StaticArray[U8, 128].zero()
 
   dnum: U32 = 0
   while dnum < 64
-    if dnum == lmap.sys_disk
+    if lmap.is_sys_disk(dnum)
       dnum += 1
       next
     end
@@ -419,7 +498,7 @@ def list_removable_windows(opts: ListOptions) -> Result[Array[Drive], String]
       end
 
       br.* = 0
-      rc2 = cb_win_device_io_control(h, ioctl_disk_get_drive_geometry_ex, nil, 0, geom_buf.as_slice.ptr, 64, br)
+      rc2 = cb_win_device_io_control(h, ioctl_disk_get_drive_geometry_ex, nil, 0, geom_buf.as_slice.ptr, 128, br)
       if rc2 == 0 and br.* >= 32
         sec = binary.get_u32_le(geom_buf.as_slice, 20)
         if sec > 0
@@ -529,54 +608,157 @@ def find_by_path(dev_path: String, opts: ListOptions) -> Result[Drive, String]
   Result[Drive, String].err("target removable drive not found: #{dev_path}")
 end
 
-def prepare_for_write(d: Drive) -> Result[Bool, String]
+class DeviceLock
+  handles: Array[I64]
+  released: Bool
+
+  def initialize()
+    @handles = Array[I64].new()
+    @released = false
+  end
+
+  def release() -> Void
+    if @released
+      return
+    end
+    @released = true
+    i: Usize = 0
+    while i < @handles.len
+      if @handles[i] > 0
+        _ = cb_win_close_handle(@handles[i])
+      end
+      i += 1
+    end
+    @handles = Array[I64].new()
+  end
+end
+
+def win_collect_disk_volume_paths(disk_number: U32, letters: Array[String]) -> Array[String]
+  out = Array[String].new()
+  seen = Array[String].new()
+
+  # Enumerate all GUID volumes first so unlettered EFI/Linux partitions are included.
+  vbuf = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(vbuf)
+  nbytes = cb_win_find_disk_volumes(disk_number, vbuf.ptr, vbuf.len)
+  if nbytes > 0
+    lim = nbytes.to_usize
+    if lim > vbuf.len
+      lim = vbuf.len
+    end
+    pos: Usize = 0
+    while pos < lim
+      endp = pos
+      while endp < lim and vbuf[endp] != 0
+        endp += 1
+      end
+      if endp > pos
+        vp = vbuf.slice(pos, endp).to_string
+        low = str.to_lower(vp)
+        dup = false
+        si: Usize = 0
+        while si < seen.len
+          if seen[si] == low
+            dup = true
+            break
+          end
+          si += 1
+        end
+        if !dup
+          seen.push(low)
+          out.push(vp)
+        end
+      end
+      pos = endp + 1
+    end
+  end
+
+  li: Usize = 0
+  while li < letters.len
+    vp = "\\\\.\\#{dtype.trim_right_slashes(letters[li])}"
+    low = str.to_lower(vp)
+    dup = false
+    si: Usize = 0
+    while si < seen.len
+      if seen[si] == low
+        dup = true
+        break
+      end
+      si += 1
+    end
+    if !dup
+      seen.push(low)
+      out.push(vp)
+    end
+    li += 1
+  end
+  out
+end
+
+def prepare_for_write_lock(d: Drive) -> Result[DeviceLock, String]
   _ = dtype.validate_target(d, true)?
+  guard = DeviceLock.new()
 
   if is_windows()
     lmap = win_map_drive_letters()
-    if d.disk_number == lmap.sys_disk
-      return Result[Bool, String].err("refusing to write to a system or OS-mounted disk: #{d.device_path}")
+    if lmap.is_sys_disk(d.disk_number)
+      return Result[DeviceLock, String].err("refusing to write to a system or OS-mounted disk: #{d.device_path}")
     end
-    locked_handles = Array[I64].new()
-    letters = lmap.letters_by_disk[d.disk_number.to_usize]
-    li: Usize = 0
-    while li < letters.len
-      vol_path = "\\\\.\\#{dtype.trim_right_slashes(letters[li])}"
+    letters = Array[String].new()
+    if d.disk_number.to_usize < lmap.letters_by_disk.len
+      letters = lmap.letters_by_disk[d.disk_number.to_usize]
+    end
+    vol_paths = win_collect_disk_volume_paths(d.disk_number, letters)
+
+    vi: Usize = 0
+    while vi < vol_paths.len
+      vol_path = vol_paths[vi]
       vh = cb_win_open_device(vol_path.cstr, 2, 0)
       if vh > 0
         locked = false
+        lock_err: I32 = 0
+        dismount_err: I32 = 0
         with_arena(32) do |a|
           br = a.alloc[U32]()
           attempt: I32 = 0
           while attempt < 5
             br.* = 0
-            if cb_win_device_io_control(vh, fsctl_lock_volume, nil, 0, nil, 0, br) == 0
+            lock_err = cb_win_device_io_control(vh, fsctl_lock_volume, nil, 0, nil, 0, br)
+            if lock_err == 0
               locked = true
               break
             end
-            time.sleep_ms(300)
+            time.sleep_ms(250)
             attempt += 1
           end
           br.* = 0
-          _ = cb_win_device_io_control(vh, fsctl_dismount_volume, nil, 0, nil, 0, br)
+          dismount_err = cb_win_device_io_control(vh, fsctl_dismount_volume, nil, 0, nil, 0, br)
+          if !locked and dismount_err == 0
+            br.* = 0
+            lock_err = cb_win_device_io_control(vh, fsctl_lock_volume, nil, 0, nil, 0, br)
+            if lock_err == 0
+              locked = true
+            end
+          end
         end
         if locked
-          locked_handles.push(vh)
+          guard.handles.push(vh)
         else
           _ = cb_win_close_handle(vh)
+          guard.release()
+          return Result[DeviceLock, String].err("cannot lock volume #{vol_path} (lock err #{0 - lock_err}, dismount err #{0 - dismount_err}) — close open Explorer windows or apps using this drive and retry")
         end
+      else
+        guard.release()
+        return Result[DeviceLock, String].err("cannot open volume #{vol_path} for exclusive lock (err #{0 - vh})")
       end
-      li += 1
+      vi += 1
     end
 
     dh = cb_win_open_device(d.device_path.cstr, 2, 0)
     if dh <= 0
-      hi: Usize = 0
-      while hi < locked_handles.len
-        _ = cb_win_close_handle(locked_handles[hi])
-        hi += 1
-      end
-      return Result[Bool, String].err("open #{d.device_path} to clear drive layout failed (err #{0 - dh})")
+      guard.release()
+      return Result[DeviceLock, String].err("open #{d.device_path} to clear drive layout failed (err #{0 - dh})")
     end
     with_arena(32) do |a|
       br = a.alloc[U32]()
@@ -586,12 +768,7 @@ def prepare_for_write(d: Drive) -> Result[Bool, String]
       _ = cb_win_device_io_control(dh, ioctl_disk_update_properties, nil, 0, nil, 0, br)
     end
     _ = cb_win_close_handle(dh)
-    hi: Usize = 0
-    while hi < locked_handles.len
-      _ = cb_win_close_handle(locked_handles[hi])
-      hi += 1
-    end
-    return Result[Bool, String].ok(true)
+    return Result[DeviceLock, String].ok(guard)
   end
 
   mounts = read_proc_mounts("/proc/mounts")
@@ -601,7 +778,7 @@ def prepare_for_write(d: Drive) -> Result[Bool, String]
     m = mounts[mi]
     if is_device_or_partition(m.device, d.device_path)
       if dtype.is_protected_mount(m.mount_point)
-        return Result[Bool, String].err("refusing to write to a system or OS-mounted disk: #{m.device} mounted at #{m.mount_point}")
+        return Result[DeviceLock, String].err("refusing to write to a system or OS-mounted disk: #{m.device} mounted at #{m.mount_point}")
       end
       to_unmount.push(m)
     end
@@ -639,10 +816,16 @@ def prepare_for_write(d: Drive) -> Result[Bool, String]
       break
     end
     if rc != 0
-      return Result[Bool, String].err("unmount #{item.device} (#{item.mount_point}) failed (errno #{0 - rc})")
+      return Result[DeviceLock, String].err("unmount #{item.device} (#{item.mount_point}) failed (errno #{0 - rc})")
     end
     ui += 1
   end
+  Result[DeviceLock, String].ok(guard)
+end
+
+def prepare_for_write(d: Drive) -> Result[Bool, String]
+  lock = prepare_for_write_lock(d)?
+  lock.release()
   Result[Bool, String].ok(true)
 end
 

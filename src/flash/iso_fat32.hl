@@ -14,6 +14,7 @@ import "src/device/types" as dtype
 import "src/device/device" as device
 import "src/image/detect" as detect
 import "src/image/distro" as distro
+import "src/image/efi" as efi
 import "src/flash/job" as job
 
 const fat32_file_limit: U64 = 0xFFFFFFFF
@@ -33,6 +34,49 @@ def stem_without_ext(base: String) -> String
   base
 end
 
+def preflight_iso_fat32(spec: JobSpec, disk_size: U64, sector_size_in: U32 = 512) -> Result[Bool, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  if unattend.is_enabled(spec.unattend)
+    _ = unattend.generate(spec.unattend)?
+  end
+
+  iso_file = fs.open_read(spec.image_path)?
+  defer iso_file.close()
+  iso_sz = iso_file.size()?
+  iso_dev = block.from_file(iso_file, iso_sz)
+  iso_fs = detect.open_image_fs(iso_dev, iso_sz)?
+
+  total_bytes: U64 = 0
+  ei: Usize = 0
+  while ei < iso_fs.entries.len
+    e = iso_fs.entries[ei]
+    if !e.is_dir
+      total_bytes += e.size
+      if e.size > fat32_file_limit
+        if !str.ends_with(str.to_lower(e.path), ".wim")
+          return Result[Bool, String].err("file '#{e.path}' (#{dtype.format_bytes(e.size)}) exceeds the 4 GiB FAT32 limit and cannot be losslessly split (only non-solid .wim archives support .swm splitting)")
+        end
+        wim_dev = iso_fs.open_block(e.path)?
+        _ = wim.plan_split(wim_dev, wim.default_max_part_size())?
+      end
+    end
+    ei += 1
+  end
+
+  overhead: U64 = 67108864
+  min_fat32_bytes = 66600 * sector_size.to_u64 + 2097152
+  if disk_size < min_fat32_bytes
+    return Result[Bool, String].err("target drive too small for GPT + FAT32 at #{sector_size}B sectors")
+  end
+  if total_bytes + overhead > disk_size
+    return Result[Bool, String].err("ISO contents (#{dtype.format_bytes(total_bytes)}) exceed target drive capacity (#{dtype.format_bytes(disk_size)})")
+  end
+  Result[Bool, String].ok(true)
+end
+
 def write_iso_fat32(
   cancel: CancelToken,
   spec: JobSpec,
@@ -42,6 +86,8 @@ def write_iso_fat32(
   sector_size: U32,
   sink: ProgressSink
 ) -> Result[Bool, String]
+  _ = preflight_iso_fat32(spec, disk_size, sector_size)?
+
   iso_file = fs.open_read(spec.image_path)?
   defer iso_file.close()
   iso_sz = iso_file.size()?
@@ -59,11 +105,6 @@ def write_iso_fat32(
     ei += 1
   end
 
-  overhead: U64 = 67108864
-  if total_bytes + overhead > disk_size
-    return Result[Bool, String].err("ISO contents (#{dtype.format_bytes(total_bytes)}) exceed target drive capacity (#{dtype.format_bytes(disk_size)})")
-  end
-
   label = str.trim(spec.volume_label)
   if label.len == 0
     label = str.trim(info.volume_label)
@@ -78,6 +119,7 @@ def write_iso_fat32(
 
   tracker = SpeedTracker.new(total_bytes)
   copied: U64 = 0
+  wrote_efi_loader = false
   chunk_buf = Heap.alloc_slice[U8](1048576)
   defer Heap.free_slice(chunk_buf)
 
@@ -102,6 +144,10 @@ def write_iso_fat32(
       end
       ei += 1
       next
+    end
+    lp_entry = str.to_lower(e.path)
+    if str.starts_with(lp_entry, "efi/boot/boot") and str.ends_with(lp_entry, ".efi")
+      wrote_efi_loader = true
     end
 
     # Automatically split >4 GiB .wim files into Secure Boot FAT32 .swm parts.
@@ -269,6 +315,26 @@ def write_iso_fat32(
     end
 
     ei += 1
+  end
+
+  # Populate /EFI from El Torito when the ISO filesystem tree lacks UEFI boot binaries.
+  if !wrote_efi_loader
+    bundle = efi.extract_iso_efi_bundle(iso_dev, iso_sz, iso_fs)
+    bi: Usize = 0
+    while bi < bundle.files.len
+      bf = bundle.files[bi]
+      blp = str.to_lower(bf.path)
+      if (str.starts_with(blp, "efi/") or str.starts_with(blp, "loader/") or str.starts_with(blp, "boot/grub/")) and !fw.has_entry(bf.path)
+        ebw = fw.write_bytes(bf.path, bf.data.as_slice)
+        match ebw
+        when .ok(_)
+        when .err(ebe)
+          fw.abort()
+          return Result[Bool, String].err("write El Torito EFI '#{bf.path}': #{ebe}")
+        end
+      end
+      bi += 1
+    end
   end
 
   # Inject optional Windows 10/11 autounattend.xml at USB root.

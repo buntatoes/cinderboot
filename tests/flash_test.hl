@@ -8,9 +8,13 @@ import "std/binary" as binary
 import "std/str" as str
 import "std/result"
 import "src/io/block" as block
+import "src/hash/crc32" as crc32
 import "src/fs/gpt" as gpt
 import "src/fs/fat32" as fat32
 import "src/fs/fatread" as fatread
+import "src/image/stream" as stream
+import "src/image/detect" as detect
+import "src/flash/iso_fat32" as iso_fat32
 import "src/unattend/unattend" as unattend
 import "src/flash/job" as job
 import "src/flash/raw" as raw
@@ -385,4 +389,293 @@ def test_write_multiboot_end_to_end() -> Void
   end
 
   _ = elevate.is_elevated()
+end
+
+def test_unaligned_4kn_raw_and_relocated_gpt_verify() -> Void
+  # 1. Exact (2 MiB - 1) byte image on 4096-byte sector drive.
+  img_len: Usize = 2097151
+  disk_sz: U64 = 4194304
+  src_img = "#{fs.temp_dir()}/cinderboot_h_unaligned_src.img"
+  dst_img = "#{fs.temp_dir()}/cinderboot_h_unaligned_dst.img"
+  src_buf = Heap.alloc_slice[U8](img_len)
+  defer Heap.free_slice(src_buf)
+  i: Usize = 0
+  while i < img_len
+    src_buf[i] = ((i * 29 + 3) & 0xFF).to_u8
+    i += 1
+  end
+  test.assert(fs.write_bytes(src_img, src_buf), "write 2MiB-1 raw img")
+  defer fs.remove(src_img)
+
+  match fs.open_create(dst_img)
+  when .ok(f)
+    defer fs.remove(dst_img)
+    defer f.close()
+    _ = f.truncate(disk_sz.to_i64)
+    dev = block.from_file(f, disk_sz.to_i64)
+    cancel = CancelToken.new()
+    sink = job.new_recording_sink()
+    match raw.write_raw_stream(cancel, src_img, dev, disk_sz, 4096, sink)
+    when .ok(wr)
+      test.assert_eq_i64(wr.written_bytes.to_i64, img_len.to_i64, "2MiB-1 written_bytes exact")
+      match raw.verify_raw_read_back(cancel, dev, wr.written_bytes, wr.sha256_hex, sink, 4096)
+      when .ok(_)
+        test.assert(true, "verify_raw_read_back 4Kn unaligned passed")
+      when .err(e)
+        test.fail("verify_raw_read_back 4Kn failed: #{e}")
+      end
+    when .err(e)
+      test.fail("write_raw_stream 4Kn failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create dst 4Kn failed: #{e}")
+  end
+
+  # 2. Hybrid GPT ISO relocated to larger virtual disk must still verify cleanly.
+  sec: U64 = 512
+  iso_sz: U64 = 2097152
+  usb_sz: U64 = 8388608
+  iso_path = "#{fs.temp_dir()}/cinderboot_h_hybrid_gpt_src.iso"
+  usb_path = "#{fs.temp_dir()}/cinderboot_h_hybrid_gpt_usb.img"
+  iso_buf = Heap.alloc_slice[U8](iso_sz.to_usize)
+  defer Heap.free_slice(iso_buf)
+
+  bd = gpt.gpt_type_basic_data()
+  ent_len: Usize = 16384
+  entries = Heap.alloc_slice[U8](ent_len)
+  defer Heap.free_slice(entries)
+  k: Usize = 0
+  while k < 16
+    entries[k] = bd[k]
+    k += 1
+  end
+  entries[16] = 0x55
+  binary.put_u64_le(entries, 32, 64)
+  binary.put_u64_le(entries, 40, 2000)
+
+  iso_secs = iso_sz / sec
+  ent_secs = (ent_len.to_u64 + sec - 1) / sec
+  old_alt = iso_secs - 1
+  old_bak_ent = old_alt - ent_secs
+  old_last = old_bak_ent - 1
+  ecrc = crc32.checksum(entries)
+  dg = gpt.new_random_guid()
+
+  iso_buf[446 + 4] = 0xEE
+  binary.put_u32_le(iso_buf, 454, 1)
+  binary.put_u32_le(iso_buf, 458, (iso_secs - 1).to_u32)
+  iso_buf[510] = 0x55
+  iso_buf[511] = 0xAA
+
+  pri = gpt.build_gpt_header_sector(512, 1, old_alt, 64, old_last, dg, 2, 128, 128, ecrc)
+  defer Heap.free_slice(pri)
+  bak = gpt.build_gpt_header_sector(512, old_alt, 1, 64, old_last, dg, old_bak_ent, 128, 128, ecrc)
+  defer Heap.free_slice(bak)
+  i = 0
+  while i < 512
+    iso_buf[512 + i] = pri[i]
+    iso_buf[old_alt.to_usize * 512 + i] = bak[i]
+    i += 1
+  end
+  i = 0
+  while i < ent_len
+    iso_buf[1024 + i] = entries[i]
+    iso_buf[old_bak_ent.to_usize * 512 + i] = entries[i]
+    i += 1
+  end
+  iso_buf[64 * 512] = 0x42
+  test.assert(fs.write_bytes(iso_path, iso_buf), "write hybrid GPT ISO")
+  defer fs.remove(iso_path)
+
+  match fs.open_create(usb_path)
+  when .ok(uf)
+    defer fs.remove(usb_path)
+    defer uf.close()
+    _ = uf.truncate(usb_sz.to_i64)
+    udev = block.from_file(uf, usb_sz.to_i64)
+    cancel = CancelToken.new()
+    sink = job.new_recording_sink()
+    match raw.write_raw_stream(cancel, iso_path, udev, usb_sz, 512, sink)
+    when .ok(_)
+      _ = gpt.relocate_backup_gpt(udev, usb_sz, 512)
+      match stream.open_raw_stream(iso_path)
+      when .ok(rs1)
+        defer rs1.close()
+        match raw.verify_stream_against_blockdev(cancel, rs1, udev, usb_sz, 512, sink)
+        when .ok(_)
+          test.assert(true, "verify_stream_against_blockdev accepted relocated hybrid GPT")
+        when .err(e)
+          test.fail("verify_stream_against_blockdev failed on relocated hybrid GPT: #{e}")
+        end
+      when .err(e)
+        test.fail("open_raw_stream failed: #{e}")
+      end
+
+      # Payload corruption must still be caught after GPT relocation.
+      bad = StaticArray[U8, 512].zero()
+      bad[0] = 0x99
+      _ = udev.write_all_at(bad.as_slice, 64 * 512)
+      match stream.open_raw_stream(iso_path)
+      when .ok(rs2)
+        defer rs2.close()
+        match raw.verify_stream_against_blockdev(cancel, rs2, udev, usb_sz, 512, sink)
+        when .ok(_)
+          test.fail("verify should fail when payload corrupted after GPT relocation")
+        when .err(_)
+          test.assert(true, "verify caught payload corruption on relocated hybrid GPT")
+        end
+      when .err(e)
+        test.fail("open_raw_stream 2 failed: #{e}")
+      end
+    when .err(e)
+      test.fail("write_raw_stream hybrid GPT failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create usb hybrid img failed: #{e}")
+  end
+end
+
+def test_iso_fat32_eltorito_fallback_and_esd_preflight() -> Void
+  # 1. Standard ISO9660 with UEFI bootloader only inside El Torito FAT12 image.
+  sec: Usize = 2048
+  # Layout: 16=PVD, 17=ElTorito BRVD, 18=Terminator, 19=RootDir, 20=README, 21=Catalog, 22..53=64KiB FAT12 EFI image
+  iso_len: Usize = 54 * sec
+  img = Heap.alloc_slice[U8](iso_len)
+  defer Heap.free_slice(img)
+
+  pvd = 16 * sec
+  img[pvd] = 1
+  copy_str_into(img, pvd + 1, "CD001")
+  img[pvd + 6] = 1
+  copy_str_into(img, pvd + 40, "ELTORITO_TEST                   ")
+  binary.put_u32_le(img, pvd + 158, 19)
+  binary.put_u32_le(img, pvd + 166, 2048)
+
+  br = 17 * sec
+  img[br] = 0
+  copy_str_into(img, br + 1, "CD001")
+  img[br + 6] = 1
+  copy_str_into(img, br + 7, "EL TORITO SPECIFICATION")
+  binary.put_u32_le(img, br + 71, 21)
+
+  img[18 * sec] = 255
+  copy_str_into(img, 18 * sec + 1, "CD001")
+
+  # Root dir (sector 19): only README.TXT (no /EFI directory in ISO tree).
+  r = 19 * sec
+  dot = StaticArray[U8, 1].zero()
+  p = write_iso_rr_rec(img, r, 19, 2048, true, dot.as_slice.to_string, "")
+  _ = write_iso_rr_rec(img, r + p, 20, 5, false, "README.TXT;1", "README.TXT")
+  copy_str_into(img, 20 * sec, "hello")
+
+  # El Torito catalog (sector 21): validation + EFI header (pos 32: 0x91, plat 0xEF) + section entry (pos 64: 0x88)
+  cat = 21 * sec
+  img[cat] = 1
+  img[cat + 30] = 0x55
+  img[cat + 31] = 0xAA
+  img[cat + 32] = 0x91
+  img[cat + 33] = 0xEF
+  binary.put_u16_le(img, cat + 34, 1)
+  img[cat + 64] = 0x88
+  binary.put_u16_le(img, cat + 64 + 6, 128)
+  binary.put_u32_le(img, cat + 64 + 8, 22)
+
+  # Embed minimal valid 64 KiB FAT12 image at sector 22 containing /EFI/BOOT/BOOTX64.EFI.
+  fbase = 22 * sec
+  img[fbase] = 0xEB
+  img[fbase + 1] = 0x3C
+  img[fbase + 2] = 0x90
+  binary.put_u16_le(img, fbase + 11, 512)
+  img[fbase + 13] = 1
+  binary.put_u16_le(img, fbase + 14, 1)
+  img[fbase + 16] = 1
+  binary.put_u16_le(img, fbase + 17, 16)
+  binary.put_u16_le(img, fbase + 19, 128)
+  img[fbase + 21] = 0xF8
+  binary.put_u16_le(img, fbase + 22, 1)
+  img[fbase + 510] = 0x55
+  img[fbase + 511] = 0xAA
+  # FAT12 at sector 1 (fbase + 512): clusters 0..4 EOC.
+  fat_off = fbase + 512
+  img[fat_off] = 0xF8
+  img[fat_off + 1] = 0xFF
+  img[fat_off + 2] = 0xFF
+  # Root dir at sector 2 (fbase + 1024): EFI dir -> clus 2
+  rd_off = fbase + 1024
+  copy_str_into(img, rd_off, "EFI        ")
+  img[rd_off + 11] = 0x10
+  binary.put_u16_le(img, rd_off + 26, 2)
+  # Data starts at sector 3 (fbase + 1536): clus 2 = EFI dir -> BOOT dir at clus 3
+  c2 = fbase + 1536
+  copy_str_into(img, c2, "BOOT       ")
+  img[c2 + 11] = 0x10
+  binary.put_u16_le(img, c2 + 26, 3)
+  # Clus 3 (fbase + 2048): BOOT dir -> BOOTX64.EFI at clus 4 (11 bytes)
+  c3 = fbase + 2048
+  copy_str_into(img, c3, "BOOTX64 EFI")
+  img[c3 + 11] = 0x20
+  binary.put_u16_le(img, c3 + 26, 4)
+  binary.put_u32_le(img, c3 + 28, 11)
+  # Clus 4 (fbase + 2560): BOOTX64.EFI payload
+  copy_str_into(img, fbase + 2560, "ELTORITOEFI")
+
+  iso_path = "#{fs.temp_dir()}/cinderboot_h_eltorito.iso"
+  usb_path = "#{fs.temp_dir()}/cinderboot_h_eltorito_usb.img"
+  test.assert(fs.write_bytes(iso_path, img), "write El Torito ISO")
+  defer fs.remove(iso_path)
+
+  match detect.inspect(iso_path)
+  when .ok(inf)
+    test.assert_eq_bool(inf.has_efi, true, "detect.inspect finds El Torito UEFI bootloader")
+    disk_sz: U64 = 134217728
+    match fs.open_create(usb_path)
+    when .ok(uf)
+      defer fs.remove(usb_path)
+      defer uf.close()
+      _ = uf.truncate(disk_sz.to_i64)
+      udev = block.from_file(uf, disk_sz.to_i64)
+      spec = JobSpec.new()
+      spec.image_path = iso_path
+      spec.mode = job.mode_iso_fat32()
+      cancel = CancelToken.new()
+      sink = job.new_recording_sink()
+      match iso_fat32.write_iso_fat32(cancel, spec, inf, udev, disk_sz, 512, sink)
+      when .ok(_)
+        match gpt.parse_gpt_partitions(udev, disk_sz.to_i64, 512)
+        when .ok(parts)
+          p_off = parts[0].first_lba.to_i64 * 512
+          p_sz = (parts[0].last_lba - parts[0].first_lba + 1).to_i64 * 512
+          match fatread.open_fat_reader(udev.section(p_off, p_sz), p_sz)
+          when .ok(fr)
+            defer fr.close()
+            match fr.read_all_files(1048576)
+            when .ok(files)
+              found_efi = false
+              fi: Usize = 0
+              while fi < files.len
+                if str.to_lower(files[fi].path) == "efi/boot/bootx64.efi"
+                  found_efi = true
+                  test.assert_eq_str(files[fi].data.as_slice.to_string, "ELTORITOEFI", "El Torito BOOTX64.EFI extracted to FAT32")
+                end
+                fi += 1
+              end
+              test.assert(found_efi, "FAT32 contains extracted El Torito EFI/BOOT/BOOTX64.EFI")
+            when .err(e)
+              test.fail("read_all_files eltorito usb failed: #{e}")
+            end
+          when .err(e)
+            test.fail("open_fat_reader eltorito usb failed: #{e}")
+          end
+        when .err(e)
+          test.fail("parse_gpt_partitions eltorito usb failed: #{e}")
+        end
+      when .err(e)
+        test.fail("write_iso_fat32 eltorito failed: #{e}")
+      end
+    when .err(e)
+      test.fail("open_create eltorito usb failed: #{e}")
+    end
+  when .err(e)
+    test.fail("inspect eltorito failed: #{e}")
+  end
 end

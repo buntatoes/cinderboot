@@ -29,7 +29,8 @@ def execute(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bo
       0.0,
       "Unmounting and preparing #{drv.device_path} (#{drv.display_label()}) for #{images.len}-distro multiboot..."
     ))
-    _ = device.prepare_for_write(drv)?
+    lock = device.prepare_for_write_lock(drv)?
+    defer lock.release()
     return multiboot.flash_multiboot_to_drive(cancel, spec, drv, sink)
   end
 
@@ -47,6 +48,14 @@ def execute(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bo
     end
   end
 
+  if effective_mode != job.mode_raw() and effective_mode != job.mode_windows_fat32() and effective_mode != job.mode_iso_fat32()
+    return Result[Bool, String].err("unknown flash mode: '#{effective_mode}'")
+  end
+
+  if effective_mode == job.mode_windows_fat32() or effective_mode == job.mode_iso_fat32()
+    _ = iso_fat32.preflight_iso_fat32(spec, drv.size_bytes, drv.sector_size)?
+  end
+
   sink.emit(ProgressEvent.new(
     "prepare",
     0,
@@ -55,12 +64,11 @@ def execute(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bo
     0.0,
     "Unmounting and preparing #{drv.device_path} (#{drv.display_label()})..."
   ))
-  _ = device.prepare_for_write(drv)?
+  lock = device.prepare_for_write_lock(drv)?
+  defer lock.release()
 
   if effective_mode == job.mode_raw()
     return raw.flash_raw_to_drive(cancel, spec, info, drv, sink)
-  elsif effective_mode == job.mode_windows_fat32() or effective_mode == job.mode_iso_fat32()
-    return iso_fat32.flash_iso_fat32_to_drive(cancel, spec, info, drv, sink)
   end
-  Result[Bool, String].err("unknown flash mode: '#{effective_mode}'")
+  iso_fat32.flash_iso_fat32_to_drive(cancel, spec, info, drv, sink)
 end

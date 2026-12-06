@@ -11,6 +11,8 @@ import "src/image/imagefs" as imagefs
 import "src/image/udf" as udf
 import "src/image/iso9660" as iso9660
 import "src/image/distro" as distro
+import "src/image/efi" as efi
+import "src/wim/split" as wim
 
 @[nogc]
 def kind_windows_iso() -> String
@@ -187,14 +189,47 @@ def inspect(img_path: String) -> Result[ImageInfo, String]
       info.kind = kind_windows_iso()
       info.install_wim_path = wim_path
       info.install_wim_bytes = wim_size
-      info.requires_wim_split = wim_size > fat32_max
       info.recommended_mode = "windows-fat32"
-      if info.requires_wim_split
-        info.summary = "Windows Installer ISO (#{info.iso_format}) • Auto-Split WIM (#{format_gib_2dp(wim_size)} GiB) -> Secure Boot FAT32"
+      if wim_size > fat32_max
+        is_solid = str.ends_with(str.to_lower(wim_path), ".esd")
+        if !is_solid
+          match img_fs.open_block(wim_path)
+          when .ok(wdev)
+            match wim.parse_header(wdev)
+            when .ok(wh)
+              if wh.version == 0x00000E00
+                is_solid = true
+              end
+            when .err(_)
+            end
+          when .err(_)
+          end
+        end
+        if is_solid
+          info.requires_wim_split = false
+          info.summary = "Windows Installer ISO (#{info.iso_format}) • Solid ESD/WIM (#{format_gib_2dp(wim_size)} GiB > 4 GiB FAT32 limit — cannot losslessly split)"
+        else
+          info.requires_wim_split = true
+          info.summary = "Windows Installer ISO (#{info.iso_format}) • Auto-Split WIM (#{format_gib_2dp(wim_size)} GiB) -> Secure Boot FAT32"
+        end
       else
+        info.requires_wim_split = false
         info.summary = "Windows Installer ISO (#{info.iso_format}) • GPT FAT32 UEFI Mode"
       end
       return Result[ImageInfo, String].ok(info)
+    end
+
+    if !info.has_efi and img_fs.has_el_torito
+      bundle = efi.extract_iso_efi_bundle(dev, sz_opt, img_fs)
+      bi: Usize = 0
+      while bi < bundle.files.len
+        blp = str.to_lower(bundle.files[bi].path)
+        if str.starts_with(blp, "efi/boot/boot") and str.ends_with(blp, ".efi")
+          info.has_efi = true
+          break
+        end
+        bi += 1
+      end
     end
 
     prof = distro.detect_linux_boot(img_fs, info.file_name, info.volume_label, "")

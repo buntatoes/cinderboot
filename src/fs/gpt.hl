@@ -472,9 +472,12 @@ def relocate_backup_gpt(dev: BlockDev, disk_size: U64, sector_size_in: U32) -> R
   end
 
   padded_len = (entries_sectors * sec).to_usize
+  if (part_entries_lba + entries_sectors) * sec > disk_size
+    return Result[Bool, String].ok(false)
+  end
   entries_padded = Heap.alloc_slice[U8](padded_len)
   defer Heap.free_slice(entries_padded)
-  _ = dev.read_exact_at(entries_padded.slice(0, entries_byte_len.to_usize), (part_entries_lba * sec).to_i64)?
+  _ = dev.read_exact_at(entries_padded, (part_entries_lba * sec).to_i64)?
   if crc32.checksum(entries_padded.slice(0, entries_byte_len.to_usize)) != entries_crc
     return Result[Bool, String].ok(false)
   end
@@ -599,7 +602,12 @@ def parse_gpt_partitions(dev: BlockDev, total_size: I64, sector_size_in: U32) ->
     return Result[Array[GptPartition], String].err("GPT partition array exceeds image bounds")
   end
 
-  buf = Heap.alloc_slice[U8](table_len.to_usize)
+  padded_table_len = ((table_len + sec - 1) / sec) * sec
+  read_len = padded_table_len
+  if table_off + read_len > total_size
+    read_len = table_len
+  end
+  buf = Heap.alloc_slice[U8](read_len.to_usize)
   defer Heap.free_slice(buf)
   _ = dev.read_exact_at(buf, table_off)?
 
@@ -638,4 +646,205 @@ def parse_gpt_partitions(dev: BlockDev, total_size: I64, sector_size_in: U32) ->
     i += 1
   end
   Result[Array[GptPartition], String].ok(out)
+end
+
+class RelocatedGptPlan
+  sector_size: U32
+  lba0: Array[U8]
+  lba1: Array[U8]
+  bak_hdr: Array[U8]
+  old_alt_lba: U64
+  zero_old_alt: Bool
+  new_alt_lba: U64
+  new_backup_entries_lba: U64
+  entries_byte_len: Usize
+  entries_padded_len: Usize
+  entries_crc: U32
+
+  def initialize(
+    @sector_size: U32,
+    @lba0: Array[U8],
+    @lba1: Array[U8],
+    @bak_hdr: Array[U8],
+    @old_alt_lba: U64,
+    @zero_old_alt: Bool,
+    @new_alt_lba: U64,
+    @new_backup_entries_lba: U64,
+    @entries_byte_len: Usize,
+    @entries_padded_len: Usize,
+    @entries_crc: U32
+  )
+  end
+end
+
+def bytes_to_array(s: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def plan_relocated_gpt_from_head(head: Slice[U8], disk_size: U64, sector_size_in: U32) -> RelocatedGptPlan?
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: U64 = sector_size.to_u64
+  sec_u = sec.to_usize
+  total_sectors = disk_size / sec
+  if total_sectors < 128 or head.len.to_u64 < 2 * sec
+    return nil
+  end
+
+  mbr_sl = head.slice(0, sec_u)
+  hdr = head.slice(sec_u, 2 * sec_u)
+  if !is_efi_part_sig(hdr)
+    return nil
+  end
+
+  hdr_size = binary.get_u32_le(hdr, 12)
+  if hdr_size < 92 or hdr_size.to_u64 > sec
+    return nil
+  end
+  got_hdr_crc = binary.get_u32_le(hdr, 16)
+  hdr_chk = Heap.alloc_slice[U8](hdr_size.to_usize)
+  defer Heap.free_slice(hdr_chk)
+  ci: Usize = 0
+  while ci < hdr_size.to_usize
+    hdr_chk[ci] = hdr[ci]
+    ci += 1
+  end
+  binary.put_u32_le(hdr_chk, 16, 0)
+  if crc32.checksum(hdr_chk) != got_hdr_crc
+    return nil
+  end
+
+  my_lba = binary.get_u64_le(hdr, 24)
+  old_alt_lba = binary.get_u64_le(hdr, 32)
+  first_usable = binary.get_u64_le(hdr, 40)
+  old_last_usable = binary.get_u64_le(hdr, 48)
+  part_entries_lba = binary.get_u64_le(hdr, 72)
+  num_entries = binary.get_u32_le(hdr, 80)
+  entry_size = binary.get_u32_le(hdr, 84)
+  entries_crc = binary.get_u32_le(hdr, 88)
+
+  if my_lba != 1 or num_entries == 0 or entry_size < 128
+    return nil
+  end
+  new_alt_lba = total_sectors - 1
+  if old_alt_lba == new_alt_lba
+    return nil
+  end
+
+  entries_byte_len = num_entries.to_u64 * entry_size.to_u64
+  if entries_byte_len > 4 * 1024 * 1024
+    return nil
+  end
+  entries_sectors = (entries_byte_len + sec - 1) / sec
+  if new_alt_lba <= entries_sectors + 2
+    return nil
+  end
+  new_backup_entries_lba = new_alt_lba - entries_sectors
+  new_last_usable = new_backup_entries_lba - 1
+  if new_last_usable < old_last_usable or new_backup_entries_lba <= first_usable
+    return nil
+  end
+
+  entries_off = (part_entries_lba * sec).to_usize
+  entries_end = entries_off + entries_byte_len.to_usize
+  if entries_end > head.len
+    return nil
+  end
+  entries_sl = head.slice(entries_off, entries_end)
+  if crc32.checksum(entries_sl) != entries_crc
+    return nil
+  end
+
+  max_part_last_lba: U64 = 0
+  ei: U32 = 0
+  while ei < num_entries
+    base = (ei.to_u64 * entry_size.to_u64).to_usize
+    all_zero = true
+    k: Usize = 0
+    while k < 16
+      if entries_sl[base + k] != 0
+        all_zero = false
+        break
+      end
+      k += 1
+    end
+    if !all_zero
+      p_last = binary.get_u64_le(entries_sl, base + 40)
+      if p_last > new_last_usable
+        return nil
+      end
+      if p_last > max_part_last_lba
+        max_part_last_lba = p_last
+      end
+    end
+    ei += 1
+  end
+
+  pri_hdr = Heap.alloc_slice[U8](sec_u)
+  defer Heap.free_slice(pri_hdr)
+  ci = 0
+  while ci < sec_u
+    pri_hdr[ci] = hdr[ci]
+    ci += 1
+  end
+  binary.put_u64_le(pri_hdr, 32, new_alt_lba)
+  binary.put_u64_le(pri_hdr, 48, new_last_usable)
+  binary.put_u32_le(pri_hdr, 16, 0)
+  pri_crc = crc32.checksum(pri_hdr.slice(0, hdr_size.to_usize))
+  binary.put_u32_le(pri_hdr, 16, pri_crc)
+
+  bak_hdr = Heap.alloc_slice[U8](sec_u)
+  defer Heap.free_slice(bak_hdr)
+  ci = 0
+  while ci < sec_u
+    bak_hdr[ci] = pri_hdr[ci]
+    ci += 1
+  end
+  binary.put_u64_le(bak_hdr, 24, new_alt_lba)
+  binary.put_u64_le(bak_hdr, 32, 1)
+  binary.put_u64_le(bak_hdr, 72, new_backup_entries_lba)
+  binary.put_u32_le(bak_hdr, 16, 0)
+  bak_crc = crc32.checksum(bak_hdr.slice(0, hdr_size.to_usize))
+  binary.put_u32_le(bak_hdr, 16, bak_crc)
+
+  lba0 = bytes_to_array(mbr_sl)
+  if lba0.len >= 512 and lba0[510] == 0x55 and lba0[511] == 0xAA
+    pmbr_sectors = total_sectors - 1
+    if pmbr_sectors > 0xFFFFFFFF
+      pmbr_sectors = 0xFFFFFFFF
+    end
+    p: Usize = 0
+    while p < 4
+      off = 446 + p * 16
+      part_type = lba0[off + 4]
+      start_lba = binary.get_u32_le(lba0.as_slice, off + 8)
+      if part_type == 0xEE and start_lba == 1
+        binary.put_u32_le(lba0.as_slice, off + 12, pmbr_sectors.to_u32)
+      end
+      p += 1
+    end
+  end
+
+  zero_old = old_alt_lba > max_part_last_lba and old_alt_lba < new_backup_entries_lba
+  RelocatedGptPlan.new(
+    sector_size,
+    lba0,
+    bytes_to_array(pri_hdr),
+    bytes_to_array(bak_hdr),
+    old_alt_lba,
+    zero_old,
+    new_alt_lba,
+    new_backup_entries_lba,
+    entries_byte_len.to_usize,
+    (entries_sectors * sec).to_usize,
+    entries_crc
+  )
 end

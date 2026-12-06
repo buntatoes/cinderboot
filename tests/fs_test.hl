@@ -308,3 +308,121 @@ def test_fat32_case_insensitive_dirs_and_lfn_nul() -> Void
   binary.put_u16_le(rec.as_slice, 28, 81)
   test.assert_eq_str(fatread.decode_lfn_chunk(rec.as_slice), "ab", "decode_lfn_chunk stops at NUL")
 end
+
+def test_4kn_gpt_fat32_and_case_overwrite() -> Void
+  disk_size: U64 = 293601280
+  img_path = "#{fs.temp_dir()}/cinderboot_h_4kn_fat32.img"
+  match fs.open_create(img_path)
+  when .ok(f)
+    defer fs.remove(img_path)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    match gpt.write_single_partition_gpt(dev, disk_size, 4096, gpt.gpt_type_basic_data(), "CINDER_4KN")
+    when .ok(reg)
+      match fat32.format_fat32(dev, reg.offset.to_i64, reg.size, 4096, "USB4KN")
+      when .ok(fw)
+        old_xml = "OLD-UNATTEND"
+        new_xml = "NEW-CINDERBOOT-UNATTEND"
+        _ = fw.write_bytes("AutoUnattend.xml", old_xml.slice(0, old_xml.len))
+        _ = fw.write_bytes("autounattend.xml", new_xml.slice(0, new_xml.len))
+        match fw.close()
+        when .ok(_)
+        when .err(e)
+          test.fail("4Kn FAT32 close failed: #{e}")
+        end
+
+        part_dev = dev.section(reg.offset.to_i64, reg.size.to_i64)
+        match fatread.open_fat_reader(part_dev, reg.size.to_i64)
+        when .ok(fr)
+          defer fr.close()
+          test.assert_eq_i64(fr.bytes_per_sec.to_i64, 4096, "4Kn BPB_BytsPerSec == 4096")
+          match fr.read_all_files(1048576)
+          when .ok(files)
+            test.assert_eq_i64(files.len.to_i64, 1, "case-insensitive overwrite keeps single FAT32 entry")
+            if files.len == 1
+              test.assert_eq_str(files[0].data.as_slice.to_string, new_xml, "overwritten autounattend content matches")
+            end
+          when .err(e)
+            test.fail("4Kn read_all_files failed: #{e}")
+          end
+        when .err(e)
+          test.fail("4Kn open_fat_reader failed: #{e}")
+        end
+      when .err(e)
+        test.fail("4Kn format_fat32 failed: #{e}")
+      end
+    when .err(e)
+      test.fail("4Kn write_single_partition_gpt failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create 4kn img failed: #{e}")
+  end
+end
+
+def test_relocate_gpt_subsector_entries_array() -> Void
+  sec: U64 = 512
+  iso_size: U64 = 4194304
+  disk_size: U64 = 16777216
+  num_entries: U32 = 2
+  entry_size: U32 = 128
+
+  img_path = "#{fs.temp_dir()}/cinderboot_h_small_entries_gpt.img"
+  match fs.open_create(img_path)
+  when .ok(f)
+    defer fs.remove(img_path)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    iso_sectors = iso_size / sec
+    entries_len = num_entries.to_usize * entry_size.to_usize
+    entries_bytes = Heap.alloc_slice[U8](entries_len)
+    defer Heap.free_slice(entries_bytes)
+    bd = gpt.gpt_type_basic_data()
+    k: Usize = 0
+    while k < 16
+      entries_bytes[k] = bd[k]
+      k += 1
+    end
+    entries_bytes[16] = 0x33
+    binary.put_u64_le(entries_bytes, 32, 64)
+    binary.put_u64_le(entries_bytes, 40, 4000)
+
+    entries_crc = crc32.checksum(entries_bytes)
+    entries_sectors = (entries_len.to_u64 + sec - 1) / sec
+    old_alt_lba = iso_sectors - 1
+    old_bak_entries_lba = old_alt_lba - entries_sectors
+    old_last_usable = old_bak_entries_lba - 1
+    dg = gpt.new_random_guid()
+
+    mbr = StaticArray[U8, 512].zero()
+    mbr[446 + 4] = 0xEE
+    binary.put_u32_le(mbr.as_slice, 454, 1)
+    binary.put_u32_le(mbr.as_slice, 458, (iso_sectors - 1).to_u32)
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+
+    pri = gpt.build_gpt_header_sector(512, 1, old_alt_lba, 64, old_last_usable, dg, 2, num_entries, entry_size, entries_crc)
+    defer Heap.free_slice(pri)
+    _ = dev.write_all_at(mbr.as_slice, 0)
+    _ = dev.write_all_at(pri, sec.to_i64)
+    entries_padded = StaticArray[U8, 512].zero()
+    k = 0
+    while k < entries_len
+      entries_padded[k] = entries_bytes[k]
+      k += 1
+    end
+    _ = dev.write_all_at(entries_padded.as_slice, (2 * sec).to_i64)
+
+    match gpt.relocate_backup_gpt(dev, disk_size, 512)
+    when .ok(did)
+      test.assert_eq_bool(did, true, "relocate_backup_gpt succeeded with 256-byte entries table")
+    when .err(e)
+      test.fail("relocate_backup_gpt subsector entries failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create small gpt img failed: #{e}")
+  end
+end

@@ -2,6 +2,7 @@
 # Unit tests for storage drive validation, protected mount checks, and byte formatting.
 
 import "std/test" as test
+import "std/fs" as fs
 import "std/result"
 import "std/str" as str
 import "src/device/types" as dtype
@@ -103,5 +104,30 @@ def test_read_virtual_procfs_and_sysfs() -> Void
     test.assert(mounts.len > 0, "/proc/mounts returns active mount entries")
     ostype = device.read_sys_trim("/proc/sys/kernel/ostype")
     test.assert_eq_str(ostype, "Linux", "virtual sysctl/sysfs file reads trimmed content")
+  end
+end
+
+def test_linux_mount_symlink_matching() -> Void
+  test.assert(device.is_device_or_partition("/dev/sdb1", "/dev/sdb"), "literal partition matches base")
+  test.assert(device.is_device_or_partition("/dev/nvme0n1p2", "/dev/nvme0n1"), "literal nvme partition matches base")
+  test.assert(!device.is_device_or_partition("/dev/sdb10", "/dev/sdb1"), "partition prefix does not false-match sibling")
+
+  if !device.is_windows()
+    base = "#{fs.temp_dir()}/cb_mock_sdb"
+    part = "#{fs.temp_dir()}/cb_mock_sdb1"
+    other = "#{fs.temp_dir()}/cb_mock_sdc1"
+    link_p = "#{fs.temp_dir()}/cb_mock_by_uuid"
+    _ = fs.write_file(base, "b")
+    _ = fs.write_file(part, "p")
+    _ = fs.write_file(other, "o")
+    _ = fs.remove(link_p)
+    _ = fs.symlink(part, link_p)
+    defer fs.remove(base)
+    defer fs.remove(part)
+    defer fs.remove(other)
+    defer fs.remove(link_p)
+
+    test.assert(device.is_device_or_partition(link_p, base), "symlinked /dev/disk/by-* mount resolves to base device")
+    test.assert(!device.is_device_or_partition(other, base), "different mock device does not match base")
   end
 end

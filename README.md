@@ -6,7 +6,7 @@
   Cross-platform bootable USB creator for **Linux and Windows** — rewritten from scratch in **[H](https://github.com/buntatoes/h-lang)** (**GPL-3.0**).
 
   <p>
-    <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/badge/release-v0.0.7-orange" alt="Release" /></a>
+    <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/github/v/release/buntatoes/cinderboot?color=orange&label=release" alt="Release" /></a>
     <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/github/downloads/buntatoes/cinderboot/total?color=brightgreen&label=downloads" alt="Downloads" /></a>
     <img src="https://img.shields.io/badge/language-H-brightgreen" alt="Written in H" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue" alt="Platform" />
@@ -17,7 +17,7 @@
 ## Why Cinderboot?
 
 - **vs. Rufus**: Rufus is **Windows-only**. Cinderboot runs on both **Linux and Windows**, implements its own GPT, FAT32, UDF 1.02, ISO9660/Rock Ridge/Joliet, WIM splitter, compression (DEFLATE/gzip/bzip2/ZIP), and PNG/GRUB2 theme engine in H, and creates UEFI Secure Boot Windows 10/11 USB drives with zero third-party bootloader blobs.
-- **vs. Balena Etcher**: Etcher ships a large Electron runtime without Windows ISO or multiboot support. Cinderboot compiles to a compact native binary (~580 KB on Linux, ~700 KB on Windows) with SHA-256 read-back verification, Linux multi-distro UEFI multiboot, and Windows 10/11 ISO support (`autounattend.xml` customization included).
+- **vs. Balena Etcher**: Etcher ships a large Electron runtime without Windows ISO or multiboot support. Cinderboot compiles to a single compact native executable with SHA-256 read-back verification, Linux multi-distro UEFI multiboot, and Windows 10/11 ISO support (`autounattend.xml` customization included).
 
 ## Highlights
 
@@ -36,7 +36,7 @@ cinderboot
 ```
 
 ### Windows (`x86_64`)
-Download `cinderboot-v0.0.7-win64.exe` from [Releases](../../releases) and run it directly (portable, no installer needed).
+Download `cinderboot-v*-win64.exe` from the [latest release](../../releases/latest) and run it directly (portable, no installer needed).
 
 ### CLI
 ```bash
@@ -57,8 +57,10 @@ make package
 make build-windows
 ```
 
-## Contributing & Security
+## Changelog, Known Issues & Contributing
 
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history and changes across versions.
+- **Known Issues**: See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for tracked non-critical limitations.
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor notice, dependency policy, and PR guidelines.
 - **Security**: Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/buntatoes/cinderboot/security/advisories/new) (see [SECURITY.md](SECURITY.md)).
 

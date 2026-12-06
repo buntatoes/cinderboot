@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-VERSION ?= 0.0.7
+VERSION ?= 0.1.1
 
 HLC ?= $(shell command -v hlc 2>/dev/null || echo ../h-lang/build/bin/hlc)
 HLCHECK ?= $(shell command -v hlcheck 2>/dev/null || echo ../h-lang/build/bin/hlcheck)

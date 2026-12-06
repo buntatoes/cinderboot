@@ -34,11 +34,15 @@ jobs:
           "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_gc.hl -o ../h-lang/build-win/lib/hl_gc.obj
           "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_runtime.hl -o ../h-lang/build-win/lib/hl_runtime_core.obj
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_os_win32.c -o ../h-lang/build-win/lib/hl_os_win32.obj
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_tls.c -o ../h-lang/build-win/lib/hl_tls_win32.obj
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_ffi.c -o ../h-lang/build-win/lib/hl_ffi_win32.obj
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_hostfxr.c -o ../h-lang/build-win/lib/hl_hostfxr_win32.obj
           x86_64-w64-mingw32-ar rcs ../h-lang/build-win/lib/libhl_runtime_win.a \
             ../h-lang/build-win/lib/hl_gc.obj \
             ../h-lang/build-win/lib/hl_runtime_core.obj \
             ../h-lang/build-win/lib/hl_os_win32.obj \
+            ../h-lang/build-win/lib/hl_tls_win32.obj \
+            ../h-lang/build-win/lib/hl_ffi_win32.obj \
             ../h-lang/build-win/lib/hl_hostfxr_win32.obj
 
       - name: Check, test, and build Linux and Windows binaries
@@ -48,4 +52,4 @@ jobs:
           make package
           ./dist/cinderboot --version
           make build-windows
-          file dist/cinderboot dist/cinderboot-v0.0.7-win64.exe
+          file dist/cinderboot dist/cinderboot-v0.1.1-win64.exe

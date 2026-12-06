@@ -81,7 +81,7 @@ def compute_fat32_geometry(
   fat_secs: U32 = ((tmp1 + tmp2 - 1) / tmp2).to_u32
   total_clus: U32 = 0
   iter: I32 = 0
-  while iter < 4
+  while iter < 8
     data_secs = total_sectors.to_u64 - reserved.to_u64 - num_fats.to_u64 * fat_secs.to_u64
     total_clus = (data_secs / sec_per_clus.to_u64).to_u32
     needed_bytes = (total_clus.to_u64 + 2) * 4
@@ -405,6 +405,7 @@ class FatDirState
   data: Array[U8]
   used_entries: Usize
   used_sfns: StrIntMap
+  used_names: StrIntMap
   dirty: Bool
 
   def initialize(first_clus: U32, cluster_bytes: Usize)
@@ -418,6 +419,7 @@ class FatDirState
     end
     @used_entries = 0
     @used_sfns = StrIntMap.new()
+    @used_names = StrIntMap.new()
     @dirty = true
   end
 
@@ -705,7 +707,44 @@ class Fat32Writer
     Result[Array[U32], String].ok(chain)
   end
 
+  def free_chain(first_clus: U32) -> Void
+    c = first_clus
+    steps: U32 = 0
+    while c >= 2 and c.to_usize < @fat.len and steps <= @total_clusters
+      nxt = @fat[c.to_usize] & 0x0FFFFFFF
+      @fat[c.to_usize] = fat32_free
+      @free_clus_count += 1
+      if nxt < 2 or nxt >= 0x0FFFFFF8
+        break
+      end
+      c = nxt
+      steps += 1
+    end
+  end
+
   def add_dir_entry(dir: FatDirState, name: String, attr: U8, first_clus: U32, file_size: U32) -> Result[Bool, String]
+    lkey = str.to_lower(name)
+    existing_off = dir.used_names.get(lkey)
+    if existing_off != nil
+      eoff = existing_off.to_usize
+      if (attr & fat32_attr_dir) != 0 or (dir.data[eoff + 11] & fat32_attr_dir) != 0
+        return Result[Bool, String].err("FAT32 entry '#{name}' collides with existing directory")
+      end
+      old_hi = binary.get_u16_le(dir.data.as_slice, eoff + 20).to_u32
+      old_lo = binary.get_u16_le(dir.data.as_slice, eoff + 26).to_u32
+      self.free_chain((old_hi << 16) | old_lo)
+      stamp = self.current_stamp()
+      dir.data[eoff + 11] = attr
+      binary.put_u16_le(dir.data.as_slice, eoff + 18, stamp.date)
+      binary.put_u16_le(dir.data.as_slice, eoff + 20, ((first_clus >> 16) & 0xFFFF).to_u16)
+      binary.put_u16_le(dir.data.as_slice, eoff + 22, stamp.time)
+      binary.put_u16_le(dir.data.as_slice, eoff + 24, stamp.date)
+      binary.put_u16_le(dir.data.as_slice, eoff + 26, (first_clus & 0xFFFF).to_u16)
+      binary.put_u32_le(dir.data.as_slice, eoff + 28, file_size)
+      dir.dirty = true
+      return Result[Bool, String].ok(true)
+    end
+
     sfn_res = make_unique_sfn(name, dir.used_sfns)
     dir.used_sfns.set(sfn_to_key(sfn_res.sfn), 1)
 
@@ -745,10 +784,12 @@ class Fat32Writer
       dir.append_empty_cluster(new_clus, @cluster_bytes.to_usize)
     end
 
+    short_off: Usize = 0
     ri: Usize = 0
     while ri < records.len
       rec = records[ri]
       off = dir.used_entries * 32
+      short_off = off
       bi: Usize = 0
       while bi < 32
         dir.data[off + bi] = rec[bi]
@@ -757,8 +798,36 @@ class Fat32Writer
       dir.used_entries += 1
       ri += 1
     end
+    dir.used_names.set(lkey, short_off.to_i64)
     dir.dirty = true
     Result[Bool, String].ok(true)
+  end
+
+  def has_entry(rel_path: String) -> Bool
+    clean = clean_fat_path(rel_path)
+    if clean.len == 0
+      return true
+    end
+    parent_path = ""
+    file_name = clean
+    last_slash: I64 = -1
+    i: Usize = 0
+    while i < clean.len
+      if clean[i] == 47
+        last_slash = i.to_i64
+      end
+      i += 1
+    end
+    if last_slash >= 0
+      parent_path = clean.slice(0, last_slash.to_usize).to_string
+      file_name = clean.slice(last_slash.to_usize + 1, clean.len).to_string
+    end
+    pidx = @dir_map.get(str.to_lower(parent_path))
+    if pidx == nil
+      return false
+    end
+    parent_dir = @dirs[pidx.to_usize]
+    parent_dir.used_names.has(str.to_lower(file_name))
   end
 
   def mkdir_all(rel_path: String) -> Result[Bool, String]
@@ -792,6 +861,9 @@ class Fat32Writer
         return Result[Bool, String].err("missing parent FAT32 directory '#{parent_key}'")
       end
       parent_dir = @dirs[pidx.to_usize]
+      if parent_dir.used_names.has(seg_key)
+        return Result[Bool, String].err("FAT32 path '#{seg}' already exists as a file")
+      end
       clus = self.alloc_cluster()?
 
       new_dir = FatDirState.new(clus, @cluster_bytes.to_usize)
@@ -843,6 +915,10 @@ class Fat32Writer
       return Result[Fat32FileWriter, String].err("missing parent directory '#{parent_path}'")
     end
     parent_dir = @dirs[pidx.to_usize]
+    existing_off = parent_dir.used_names.get(str.to_lower(file_name))
+    if existing_off != nil and (parent_dir.data[existing_off.to_usize + 11] & fat32_attr_dir) != 0
+      return Result[Fat32FileWriter, String].err("FAT32 path '#{rel_path}' collides with existing directory")
+    end
 
     chain = Array[U32].new()
     if size > 0
@@ -1051,12 +1127,13 @@ def format_fat32_with_opts(
   if sector_size == 0
     sector_size = 512
   end
-  if sector_size != 512
+  if sector_size != 512 and sector_size != 1024 and sector_size != 2048 and sector_size != 4096
     return Result[Fat32Writer, String].err("unsupported sector size for FAT32: #{sector_size}")
   end
   total_sectors64 = part_size / sector_size.to_u64
   if total_sectors64 < 66600
-    return Result[Fat32Writer, String].err("partition too small for FAT32 (#{part_size / (1024 * 1024)} MiB; minimum ~34 MiB)")
+    min_mib = (66600 * sector_size.to_u64 + 1048575) / 1048576
+    return Result[Fat32Writer, String].err("partition too small for FAT32 (#{part_size / (1024 * 1024)} MiB; minimum ~#{min_mib} MiB)")
   end
   if total_sectors64 > 0xFFFFFFFF
     total_sectors64 = 0xFFFFFFFF

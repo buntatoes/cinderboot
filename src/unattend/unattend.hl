@@ -38,6 +38,11 @@ def sanitize_local_username(s: String) -> String
   str.trim(out.to_string())
 end
 
+def is_builtin_account_name(name: String) -> Bool
+  low = str.to_lower(str.trim(name))
+  low == "administrator" or low == "guest" or low == "defaultaccount" or low == "wdagutilityaccount"
+end
+
 def is_enabled(o: UnattendOptions) -> Bool
   o.bypass_requirements or o.bypass_msa or o.disable_bitlocker or o.skip_privacy or sanitize_local_username(o.local_username).len > 0
 end
@@ -91,6 +96,11 @@ def generate(o: UnattendOptions) -> Result[String?, String]
     return Result[String?, String].ok(nil)
   end
 
+  user = sanitize_local_username(o.local_username)
+  if user.len > 0 and is_builtin_account_name(user)
+    return Result[String?, String].err("local Windows username '#{user}' is a built-in account and cannot be added via autounattend.xml; choose a different username")
+  end
+
   pe_cmds = Array[String].new()
   if o.bypass_requirements
     pe_cmds.push(format_sync_cmd(pe_cmds.len.to_i32 + 1, "Bypass TPM 2.0 Check", "reg add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassTPMCheck /t REG_DWORD /d 1 /f"))
@@ -141,7 +151,6 @@ def generate(o: UnattendOptions) -> Result[String?, String]
     b.write_str("  </settings>\n")
   end
 
-  user = sanitize_local_username(o.local_username)
   if o.skip_privacy or user.len > 0
     b.write_str("  <settings pass=\"oobeSystem\">\n")
     b.write_str("    <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n")

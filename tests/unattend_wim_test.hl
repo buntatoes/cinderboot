@@ -239,3 +239,23 @@ def test_wim_split_roundtrip() -> Void
   test.assert_eq_str(wim.part_file_name("install", 1), "install.swm", "part 1 name")
   test.assert_eq_str(wim.part_file_name("install", 2), "install2.swm", "part 2 name")
 end
+
+def test_unattend_rejects_builtin_accounts() -> Void
+  bad = Array[String].new()
+  bad.push("Administrator")
+  bad.push("administrator")
+  bad.push("Guest")
+  bad.push("DefaultAccount")
+  bad.push("WDAGUtilityAccount")
+  i: Usize = 0
+  while i < bad.len
+    r = unattend.generate(UnattendOptions.new(false, false, false, false, bad[i]))
+    match r
+    when .ok(_)
+      test.fail("should reject built-in account '#{bad[i]}'")
+    when .err(_)
+      test.assert(true, "rejected built-in account '#{bad[i]}'")
+    end
+    i += 1
+  end
+end

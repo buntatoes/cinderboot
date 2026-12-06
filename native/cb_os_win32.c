@@ -3,11 +3,13 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <shellapi.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 static int cb_utf8_to_wide(const char *src, wchar_t *dst, int dst_cap) {
     if (!src || !dst || dst_cap <= 0) return 0;
@@ -108,6 +110,72 @@ int32_t cb_win_device_io_control(
         return -((int32_t)(e ? e : 1));
     }
     return 0;
+}
+
+int32_t cb_win_find_disk_volumes(uint32_t disk_number, uint8_t *out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    wchar_t vol[MAX_PATH];
+    HANDLE hFind = FindFirstVolumeW(vol, MAX_PATH);
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
+
+    size_t used = 0;
+    do {
+        wchar_t open_path[MAX_PATH];
+        size_t wlen = wcslen(vol);
+        if (wlen == 0 || wlen >= MAX_PATH) continue;
+        memcpy(open_path, vol, (wlen + 1) * sizeof(wchar_t));
+        if (open_path[wlen - 1] == L'\\') {
+            open_path[wlen - 1] = L'\0';
+        }
+
+        HANDLE vh = CreateFileW(
+            open_path,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL,
+            OPEN_EXISTING,
+            0,
+            NULL
+        );
+        if (vh == INVALID_HANDLE_VALUE) continue;
+
+        uint8_t ext_buf[4096];
+        DWORD br = 0;
+        BOOL ok = DeviceIoControl(
+            vh,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            NULL,
+            0,
+            ext_buf,
+            (DWORD)sizeof(ext_buf),
+            &br,
+            NULL
+        );
+        CloseHandle(vh);
+        if (!ok || br < (DWORD)sizeof(DWORD)) continue;
+
+        const VOLUME_DISK_EXTENTS *vde = (const VOLUME_DISK_EXTENTS *)ext_buf;
+        int match = 0;
+        for (DWORD i = 0; i < vde->NumberOfDiskExtents; i++) {
+            size_t end_off = (size_t)((const uint8_t *)&vde->Extents[i + 1] - ext_buf);
+            if (end_off > (size_t)br) break;
+            if (vde->Extents[i].DiskNumber == (DWORD)disk_number) {
+                match = 1;
+                break;
+            }
+        }
+        if (!match) continue;
+
+        char utf8_vol[512];
+        int n = WideCharToMultiByte(CP_UTF8, 0, open_path, -1, utf8_vol, (int)sizeof(utf8_vol), NULL, NULL);
+        if (n > 1 && used + (size_t)n <= cap) {
+            memcpy(out_buf + used, utf8_vol, (size_t)n);
+            used += (size_t)n;
+        }
+    } while (FindNextVolumeW(hFind, vol, MAX_PATH));
+
+    FindVolumeClose(hFind);
+    return (int32_t)used;
 }
 
 int64_t cb_win_shell_execute_runas(const char *exe_utf8, const char *params_utf8, const char *dir_utf8) {

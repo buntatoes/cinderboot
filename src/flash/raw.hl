@@ -6,6 +6,7 @@ import "std/result"
 import "std/time" as time
 import "std/str" as str
 import "src/io/block" as block
+import "src/hash/crc32" as crc32
 import "src/hash/sha256" as sha256
 import "src/fs/gpt" as gpt
 import "src/device/types" as dtype
@@ -143,14 +144,15 @@ def write_raw_stream(
 
   hasher = Sha256.new()
   tracker = SpeedTracker.new(total_expected)
-  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  sec_u = sector_size.to_usize
+  buf = Heap.alloc_slice[U8](raw_chunk_size + sec_u)
   defer Heap.free_slice(buf)
   written_bytes: U64 = 0
   since_sync: U64 = 0
 
   while true
     _ = cancel.check()?
-    n = read_stream_full_or_eof(rs, buf)?
+    n = read_stream_full_or_eof(rs, buf.slice(0, raw_chunk_size))?
     if n == 0
       break
     end
@@ -162,7 +164,6 @@ def write_raw_stream(
     hasher.update(buf.slice(0, n))
 
     write_len = n
-    sec_u = sector_size.to_usize
     rem = n % sec_u
     if rem != 0
       pad = sec_u - rem
@@ -210,29 +211,51 @@ def write_raw_stream(
   Result[RawWriteResult, String].ok(RawWriteResult.new(sum, written_bytes))
 end
 
-def verify_raw_read_back(
+def read_back_sha256(
   cancel: CancelToken,
   src: BlockDev,
   written_bytes: U64,
-  expected_hex: String,
-  sink: ProgressSink
-) -> Result[Bool, String]
+  sink: ProgressSink,
+  sector_size_in: U32 = 512
+) -> Result[String, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec64 = sector_size.to_u64
   hasher = Sha256.new()
   tracker = SpeedTracker.new(written_bytes)
-  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  buf = Heap.alloc_slice[U8](raw_chunk_size + sector_size.to_usize)
   defer Heap.free_slice(buf)
-  verified: U64 = 0
 
+  src_sz: U64 = 0
+  match src.size()
+  when .ok(s)
+    if s > 0
+      src_sz = s.to_u64
+    end
+  when .err(_)
+  end
+
+  verified: U64 = 0
   while verified < written_bytes
     _ = cancel.check()?
-    want = buf.len.to_u64
+    want = raw_chunk_size.to_u64
     rem = written_bytes - verified
     if want > rem
       want = rem
     end
-    n = read_with_recovery(cancel, src, verified, buf.slice(0, want.to_usize), sink)?
-    hasher.update(buf.slice(0, n))
-    verified += n.to_u64
+    read_len = want
+    mod_rem = read_len % sec64
+    if mod_rem != 0
+      pad = sec64 - mod_rem
+      if read_len + pad <= buf.len.to_u64 and (src_sz == 0 or verified + read_len + pad <= src_sz)
+        read_len += pad
+      end
+    end
+    _ = read_with_recovery(cancel, src, verified, buf.slice(0, read_len.to_usize), sink)?
+    hasher.update(buf.slice(0, want.to_usize))
+    verified += want
     if tracker.should_emit(false)
       spd = tracker.speed(verified)
       sink.emit(ProgressEvent.new(
@@ -246,11 +269,149 @@ def verify_raw_read_back(
     end
   end
 
-  got_hex = hasher.finish_hex()
+  Result[String, String].ok(hasher.finish_hex())
+end
+
+def verify_raw_read_back(
+  cancel: CancelToken,
+  src: BlockDev,
+  written_bytes: U64,
+  expected_hex: String,
+  sink: ProgressSink,
+  sector_size_in: U32 = 512
+) -> Result[Bool, String]
+  got_hex = read_back_sha256(cancel, src, written_bytes, sink, sector_size_in)?
   if got_hex != expected_hex
     return Result[Bool, String].err("SHA-256 verification failed: wrote #{expected_hex}, read back #{got_hex}")
   end
   Result[Bool, String].ok(true)
+end
+
+def verify_relocated_backup_gpt(
+  cancel: CancelToken,
+  src: BlockDev,
+  plan: RelocatedGptPlan,
+  sink: ProgressSink
+) -> Result[Bool, String]
+  sec64 = plan.sector_size.to_u64
+  bak_hdr = Heap.alloc_slice[U8](plan.sector_size.to_usize)
+  defer Heap.free_slice(bak_hdr)
+  _ = read_with_recovery(cancel, src, plan.new_alt_lba * sec64, bak_hdr, sink)?
+  if bak_hdr.len != plan.bak_hdr.len
+    return Result[Bool, String].ok(false)
+  end
+  i: Usize = 0
+  while i < bak_hdr.len
+    if bak_hdr[i] != plan.bak_hdr[i]
+      return Result[Bool, String].ok(false)
+    end
+    i += 1
+  end
+  bak_ent = Heap.alloc_slice[U8](plan.entries_padded_len)
+  defer Heap.free_slice(bak_ent)
+  _ = read_with_recovery(cancel, src, plan.new_backup_entries_lba * sec64, bak_ent, sink)?
+  if crc32.checksum(bak_ent.slice(0, plan.entries_byte_len)) != plan.entries_crc
+    return Result[Bool, String].ok(false)
+  end
+  Result[Bool, String].ok(true)
+end
+
+def verify_stream_against_blockdev(
+  cancel: CancelToken,
+  rs: RawStream,
+  dev: BlockDev,
+  disk_size: U64,
+  sector_size_in: U32,
+  sink: ProgressSink
+) -> Result[String, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec64 = sector_size.to_u64
+  sec_u = sector_size.to_usize
+
+  h_raw = Sha256.new()
+  h_reloc = Sha256.new()
+  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  defer Heap.free_slice(buf)
+  reloc_buf = Heap.alloc_slice[U8](raw_chunk_size)
+  defer Heap.free_slice(reloc_buf)
+
+  reloc_plan: RelocatedGptPlan? = nil
+  total: U64 = 0
+  while true
+    _ = cancel.check()?
+    n = read_stream_full_or_eof(rs, buf)?
+    if n == 0
+      break
+    end
+    h_raw.update(buf.slice(0, n))
+
+    if total == 0 and disk_size >= sec64 * 128
+      reloc_plan = gpt.plan_relocated_gpt_from_head(buf.slice(0, n), disk_size, sector_size)
+    end
+    rp = reloc_plan
+    if rp != nil
+      ci: Usize = 0
+      while ci < n
+        reloc_buf[ci] = buf[ci]
+        ci += 1
+      end
+      if total == 0 and n >= 2 * sec_u
+        k: Usize = 0
+        while k < sec_u and k < rp.lba0.len
+          reloc_buf[k] = rp.lba0[k]
+          k += 1
+        end
+        k = 0
+        while k < sec_u and k < rp.lba1.len
+          reloc_buf[sec_u + k] = rp.lba1[k]
+          k += 1
+        end
+      end
+      if rp.zero_old_alt
+        z_start = rp.old_alt_lba * sec64
+        z_end = z_start + sec64
+        c_end = total + n.to_u64
+        ov_start = total
+        if z_start > ov_start
+          ov_start = z_start
+        end
+        ov_end = c_end
+        if z_end < ov_end
+          ov_end = z_end
+        end
+        if ov_end > ov_start
+          zi = (ov_start - total).to_usize
+          zlim = (ov_end - total).to_usize
+          while zi < zlim
+            reloc_buf[zi] = 0
+            zi += 1
+          end
+        end
+      end
+      h_reloc.update(reloc_buf.slice(0, n))
+    end
+    total += n.to_u64
+  end
+
+  expected_raw = h_raw.finish_hex()
+  expected_reloc = h_reloc.finish_hex()
+  got_hex = read_back_sha256(cancel, dev, total, sink, sector_size)?
+  if got_hex == expected_raw
+    return Result[String, String].ok(expected_raw)
+  end
+
+  rp_fin = reloc_plan
+  if rp_fin != nil and got_hex == expected_reloc
+    bak_ok = verify_relocated_backup_gpt(cancel, dev, rp_fin, sink)?
+    if bak_ok
+      return Result[String, String].ok(expected_raw)
+    end
+  end
+
+  Result[String, String].err("SHA-256 verification failed: wrote #{expected_raw}, read back #{got_hex}")
 end
 
 def verify_image_against_device(
@@ -263,27 +424,10 @@ def verify_image_against_device(
   drv = device.find_by_path(dev_path, ListOptions.new(include_fixed))?
   rs = stream.open_raw_stream(img_path)?
   defer rs.close()
-
-  h = Sha256.new()
-  buf = Heap.alloc_slice[U8](raw_chunk_size)
-  defer Heap.free_slice(buf)
-  total: U64 = 0
-  while true
-    _ = cancel.check()?
-    n = rs.read(buf)?
-    if n == 0
-      break
-    end
-    h.update(buf.slice(0, n))
-    total += n.to_u64
-  end
-  expected = h.finish_hex()
-
   rf = device.open_raw_read(drv)?
   defer rf.close()
   _ = device.flush_read_cache(rf)
-  _ = verify_raw_read_back(cancel, block.from_file(rf, drv.size_bytes.to_i64), total, expected, sink)?
-  Result[String, String].ok(expected)
+  verify_stream_against_blockdev(cancel, rs, block.from_file(rf, drv.size_bytes.to_i64), drv.size_bytes, drv.sector_size, sink)
 end
 
 def flash_raw_to_drive(
@@ -329,7 +473,7 @@ def flash_raw_to_drive(
   if spec.verify
     rf = device.open_raw_read(drv)?
     _ = device.flush_read_cache(rf)
-    v_res = verify_raw_read_back(cancel, block.from_file(rf, drv.size_bytes.to_i64), wr.written_bytes, wr.sha256_hex, sink)
+    v_res = verify_raw_read_back(cancel, block.from_file(rf, drv.size_bytes.to_i64), wr.written_bytes, wr.sha256_hex, sink, drv.sector_size)
     rf.close()
     match v_res
     when .ok(_)

@@ -71,6 +71,10 @@ int32_t cb_win_device_io_control(int64_t h, uint32_t c, const uint8_t *ib, uint3
     if (br) *br = 0;
     return -ENOSYS;
 }
+int32_t cb_win_find_disk_volumes(uint32_t disk_number, uint8_t *out_buf, size_t cap) {
+    (void)disk_number; (void)out_buf; (void)cap;
+    return 0;
+}
 int64_t cb_win_shell_execute_runas(const char *e, const char *p, const char *d) { (void)e; (void)p; (void)d; return -ENOSYS; }
 int32_t cb_win_wait_process(int64_t h, uint32_t ms) { (void)h; (void)ms; return -ENOSYS; }
 int32_t cb_win_get_exit_code(int64_t h) { (void)h; return -1; }

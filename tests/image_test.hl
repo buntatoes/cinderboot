@@ -14,6 +14,8 @@ import "src/image/efi" as efi
 import "src/image/distro" as distro
 import "src/image/detect" as detect
 import "src/image/stream" as stream
+import "src/flash/job" as job
+import "src/flash/iso_fat32" as iso_fat32
 
 def write_u16_tag(buf: Slice[U8], off: Usize, id: U16) -> Void
   binary.put_u16_le(buf, off, id)
@@ -319,4 +321,106 @@ def test_detect_omarchy_limine_and_expanded_distros() -> Void
   test.assert_eq_str(p_baz.family, distro.distro_fedora(), "Bazzite Fedora family")
   test.assert_eq_str(p_baz.badge_label(), "BAZZITE", "Bazzite badge")
   test.assert(str.contains(p_baz.build_copy_to_ram_args(uuid).args, "rd.live.ram=1"), "Bazzite rd.live.ram=1")
+end
+
+def test_oversized_esd_inspect_and_preflight() -> Void
+  sec_sz: Usize = 2048
+  total_len: Usize = 614400
+  img = Heap.alloc_slice[U8](total_len)
+  defer Heap.free_slice(img)
+
+  avdp_off = 256 * sec_sz
+  write_u16_tag(img, avdp_off, 2)
+  binary.put_u32_le(img, avdp_off + 16, 32768)
+  binary.put_u32_le(img, avdp_off + 20, 32)
+
+  pd_off = 32 * sec_sz
+  write_u16_tag(img, pd_off, 5)
+  binary.put_u32_le(img, pd_off + 188, 64)
+  binary.put_u32_le(img, pd_off + 192, 180)
+
+  lvd_off = 33 * sec_sz
+  write_u16_tag(img, lvd_off, 6)
+  vname = "WIN11_ESD"
+  img[lvd_off + 84] = 8
+  copy_slice_into(img, lvd_off + 85, vname.slice(0, vname.len))
+  img[lvd_off + 211] = (1 + vname.len).to_u8
+  binary.put_u32_le(img, lvd_off + 212, 2048)
+  binary.put_u32_le(img, lvd_off + 248, 2048)
+  binary.put_u32_le(img, lvd_off + 252, 0)
+  write_u16_tag(img, 34 * sec_sz, 8)
+
+  fsd_off = 64 * sec_sz
+  write_u16_tag(img, fsd_off, 256)
+  binary.put_u32_le(img, fsd_off + 400, 2048)
+  binary.put_u32_le(img, fsd_off + 404, 1)
+
+  root_off = 65 * sec_sz
+  root_fids = make_udf_fid("sources", true, 2)
+  write_u16_tag(img, root_off, 261)
+  img[root_off + 27] = 4
+  binary.put_u16_le(img, root_off + 34, 3)
+  binary.put_u64_le(img, root_off + 56, root_fids.len.to_u64)
+  binary.put_u32_le(img, root_off + 172, root_fids.len.to_u32)
+  copy_slice_into(img, root_off + 176, root_fids.as_slice)
+
+  src_off = 66 * sec_sz
+  f1 = make_udf_fid("boot.wim", false, 3)
+  f2 = make_udf_fid("install.esd", false, 4)
+  src_fids = Array[U8].new()
+  i: Usize = 0
+  while i < f1.len
+    src_fids.push(f1[i])
+    i += 1
+  end
+  i = 0
+  while i < f2.len
+    src_fids.push(f2[i])
+    i += 1
+  end
+  write_u16_tag(img, src_off, 261)
+  img[src_off + 27] = 4
+  binary.put_u16_le(img, src_off + 34, 3)
+  binary.put_u64_le(img, src_off + 56, src_fids.len.to_u64)
+  binary.put_u32_le(img, src_off + 172, src_fids.len.to_u32)
+  copy_slice_into(img, src_off + 176, src_fids.as_slice)
+
+  boot_off = 67 * sec_sz
+  boot_data = "MSWIM-BOOT-DATA"
+  write_u16_tag(img, boot_off, 261)
+  img[boot_off + 27] = 5
+  binary.put_u16_le(img, boot_off + 34, 3)
+  binary.put_u64_le(img, boot_off + 56, boot_data.len.to_u64)
+  binary.put_u32_le(img, boot_off + 172, boot_data.len.to_u32)
+  copy_slice_into(img, boot_off + 176, boot_data.slice(0, boot_data.len))
+
+  # install.esd reporting 4.5 GB (> 4 GiB FAT32 file limit).
+  esd_off = 68 * sec_sz
+  esd_sz: U64 = 4500000000
+  write_u16_tag(img, esd_off, 261)
+  img[esd_off + 27] = 5
+  binary.put_u16_le(img, esd_off + 34, 0)
+  binary.put_u64_le(img, esd_off + 56, esd_sz)
+  binary.put_u32_le(img, esd_off + 172, 0)
+
+  iso_path = "#{fs.temp_dir()}/cinderboot_h_win11_esd_4g.iso"
+  test.assert(fs.write_bytes(iso_path, img), "write synthetic oversized ESD iso")
+  defer fs.remove(iso_path)
+
+  match detect.inspect(iso_path)
+  when .ok(inf)
+    test.assert_eq_bool(inf.requires_wim_split, false, "oversized ESD does not claim auto-split")
+    test.assert(str.contains(inf.summary, "cannot losslessly split"), "oversized ESD summary states limit")
+  when .err(e)
+    test.fail("inspect ESD iso failed: #{e}")
+  end
+
+  spec = JobSpec.new()
+  spec.image_path = iso_path
+  match iso_fat32.preflight_iso_fat32(spec, 34359738368, 512)
+  when .ok(_)
+    test.fail("preflight should reject >4GiB install.esd")
+  when .err(e)
+    test.assert(str.contains(e, "4 GiB"), "preflight rejects oversized ESD cleanly")
+  end
 end

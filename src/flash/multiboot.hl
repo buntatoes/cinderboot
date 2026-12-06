@@ -546,9 +546,17 @@ def write_multiboot(
   end
   last_usable = total_sectors - 34
 
-  esp_sectors = multiboot_esp_size_bytes / sec
+  esp_bytes = multiboot_esp_size_bytes
+  min_fat32_bytes = 66600 * sec
+  if esp_bytes < min_fat32_bytes
+    esp_bytes = ((min_fat32_bytes + 1048575) / 1048576) * 1048576
+  end
+  esp_sectors = esp_bytes / sec
   esp_first_lba = align_secs
   esp_last_lba = esp_first_lba + esp_sectors - 1
+  if esp_last_lba >= last_usable
+    return Result[Bool, String].err("target drive too small for multiboot EFI System Partition")
+  end
 
   esp_label = str.trim(spec.volume_label)
   if esp_label.len == 0
@@ -585,6 +593,9 @@ def write_multiboot(
   data_label = sanitize_data_part_label(spec.multiboot.data_part_label)
   if spec.multiboot.create_data_part
     min_data_secs = multiboot_min_data_part_bytes / sec
+    if min_data_secs < 66600
+      min_data_secs = 66600
+    end
     if next_lba <= last_usable and (last_usable - next_lba + 1) >= min_data_secs
       data_first = next_lba
       data_last = last_usable
@@ -693,7 +704,8 @@ def write_multiboot(
 
   # Stream each Linux ISO raw into its dedicated GPT partition.
   tracker = SpeedTracker.new(total_iso_bytes)
-  buf = Heap.alloc_slice[U8](mb_raw_chunk_size)
+  sec_u = sector_size.to_usize
+  buf = Heap.alloc_slice[U8](mb_raw_chunk_size + sec_u)
   defer Heap.free_slice(buf)
   total_written: U64 = 0
   since_sync: U64 = 0
@@ -711,14 +723,13 @@ def write_multiboot(
         src_file.close()
         return Result[Bool, String].err("operation cancelled")
       end
-      r_res = read_file_full_or_eof(src_file, buf)
+      r_res = read_file_full_or_eof(src_file, buf.slice(0, mb_raw_chunk_size))
       match r_res
       when .ok(n)
         if n == 0
           break
         end
         write_len = n
-        sec_u = sector_size.to_usize
         rem = n % sec_u
         if rem != 0
           pad = sec_u - rem
