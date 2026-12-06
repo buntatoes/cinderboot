@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Read-only FAT12, FAT16, and FAT32 reader for EFI System Partitions and El Torito boot images.
+
+import "std/result"
+import "std/binary" as binary
+import "std/utf16" as utf16
+import "std/str" as str
+import "std/map"
+import "std/io"
+import "src/io/block" as block
+
+const fat_type_12: I32 = 12
+const fat_type_16: I32 = 16
+const fat_type_32: I32 = 32
+
+class FatFileBlob
+  path: String
+  data: Array[U8]
+
+  def initialize(@path: String, @data: Array[U8])
+  end
+end
+
+def decode_short_name(raw: Slice[U8]) -> String
+  b_end: Usize = 8
+  while b_end > 0 and raw[b_end - 1] == 32
+    b_end -= 1
+  end
+  e_end: Usize = 3
+  while e_end > 0 and raw[8 + e_end - 1] == 32
+    e_end -= 1
+  end
+  base = raw.slice(0, b_end).to_string
+  ext = raw.slice(8, 8 + e_end).to_string
+  if ext.len > 0
+    return "#{base}.#{ext}"
+  end
+  base
+end
+
+def decode_lfn_chunk(rec: Slice[U8]) -> String
+  u16 = Array[U16].new()
+  stop = false
+
+  # Slots 1..5 at offsets 1..10.
+  i: Usize = 0
+  while i < 5
+    v = binary.get_u16_le(rec, 1 + i * 2)
+    if v == 0x0000 or v == 0xFFFF
+      stop = true
+      break
+    end
+    u16.push(v)
+    i += 1
+  end
+
+  # Slots 6..11 at offsets 14..25.
+  if !stop
+    i = 0
+    while i < 6
+      v = binary.get_u16_le(rec, 14 + i * 2)
+      if v == 0x0000 or v == 0xFFFF
+        stop = true
+        break
+      end
+      u16.push(v)
+      i += 1
+    end
+  end
+
+  # Slots 12..13 at offsets 28..31.
+  if !stop
+    i = 0
+    while i < 2
+      v = binary.get_u16_le(rec, 28 + i * 2)
+      if v == 0x0000 or v == 0xFFFF
+        break
+      end
+      u16.push(v)
+      i += 1
+    end
+  end
+
+  utf16.decode_units(u16.as_slice, true)
+end
+
+class FatReader
+  dev: BlockDev
+  size: I64
+  kind: I32
+  bytes_per_sec: U32
+  sec_per_clus: U32
+  reserved_secs: U32
+  num_fats: U32
+  root_ent_cnt: U32
+  fat_secs: U32
+  root_clus: U32
+  root_dir_start_sec: U64
+  root_dir_secs: U64
+  data_start_sec: U64
+  cluster_bytes: U32
+  total_clusters: U32
+  fat_bytes: Slice[U8]
+  closed: Bool
+
+  def initialize(
+    @dev: BlockDev,
+    @size: I64,
+    @kind: I32,
+    @bytes_per_sec: U32,
+    @sec_per_clus: U32,
+    @reserved_secs: U32,
+    @num_fats: U32,
+    @root_ent_cnt: U32,
+    @fat_secs: U32,
+    @root_clus: U32,
+    @root_dir_start_sec: U64,
+    @root_dir_secs: U64,
+    @data_start_sec: U64,
+    @cluster_bytes: U32,
+    @total_clusters: U32,
+    @fat_bytes: Slice[U8]
+  )
+    @closed = false
+  end
+
+  def close() -> Void
+    if !@closed
+      @closed = true
+      Heap.free_slice(@fat_bytes)
+    end
+  end
+
+  def next_cluster(c: U32) -> U32?
+    if @kind == fat_type_12
+      off = (c + (c / 2)).to_usize
+      if off + 1 >= @fat_bytes.len
+        return nil
+      end
+      val = binary.get_u16_le(@fat_bytes, off).to_u32
+      if (c & 1) == 1
+        val = val >> 4
+      else
+        val = val & 0x0FFF
+      end
+      if val < 2 or val >= 0x0FF8
+        return nil
+      end
+      return val
+    elsif @kind == fat_type_16
+      off = (c * 2).to_usize
+      if off + 2 > @fat_bytes.len
+        return nil
+      end
+      val = binary.get_u16_le(@fat_bytes, off).to_u32
+      if val < 2 or val >= 0xFFF8
+        return nil
+      end
+      return val
+    end
+    off = (c * 4).to_usize
+    if off + 4 > @fat_bytes.len
+      return nil
+    end
+    val = binary.get_u32_le(@fat_bytes, off) & 0x0FFFFFFF
+    if val < 2 or val >= 0x0FFFFFF8
+      return nil
+    end
+    val
+  end
+
+  def read_cluster_chain(start: U32, exact_size: U32) -> Result[Array[U8], String]
+    if start < 2
+      return Result[Array[U8], String].err("invalid FAT start cluster #{start}")
+    end
+    out = Array[U8].new()
+    buf = Heap.alloc_slice[U8](@cluster_bytes.to_usize)
+    defer Heap.free_slice(buf)
+    seen = StrIntMap.new()
+
+    c = start
+    steps: I32 = 0
+    while steps < 65536
+      ckey = "#{c}"
+      if c < 2 or seen.has(ckey)
+        break
+      end
+      seen.set(ckey, 1)
+      lba = @data_start_sec + (c.to_u64 - 2) * @sec_per_clus.to_u64
+      off = lba.to_i64 * @bytes_per_sec.to_i64
+      if off < 0 or off + buf.len.to_i64 > @size
+        break
+      end
+      _ = @dev.read_exact_at(buf, off)?
+      take = buf.len
+      if exact_size > 0
+        rem = exact_size.to_usize - out.len
+        if rem < take
+          take = rem
+        end
+      end
+      i: Usize = 0
+      while i < take
+        out.push(buf[i])
+        i += 1
+      end
+      if exact_size > 0 and out.len >= exact_size.to_usize
+        return Result[Array[U8], String].ok(out)
+      end
+      nxt = self.next_cluster(c)
+      if nxt == nil
+        break
+      end
+      c = nxt
+      steps += 1
+    end
+    Result[Array[U8], String].ok(out)
+  end
+
+  def walk_dir_data(dir_data: Slice[U8], prefix: String, depth: I32, max_file_bytes: U32, out: Array[FatFileBlob]) -> Void
+    if depth > 32
+      return
+    end
+    lfn_parts = Array[String].new()
+    off: Usize = 0
+    while off + 32 <= dir_data.len
+      rec = dir_data.slice(off, off + 32)
+      first = rec[0]
+      if first == 0x00
+        break
+      end
+      if first == 0xE5
+        lfn_parts = Array[String].new()
+        off += 32
+        next
+      end
+      attr = rec[11]
+      if (attr & 0x3F) == 0x0F
+        lfn_parts.push(decode_lfn_chunk(rec))
+        off += 32
+        next
+      end
+      if (attr & 0x08) != 0
+        lfn_parts = Array[String].new()
+        off += 32
+        next
+      end
+
+      name = ""
+      if lfn_parts.len > 0
+        nb = ByteBuf.new()
+        li = lfn_parts.len
+        while li > 0
+          li -= 1
+          nb.write_str(lfn_parts[li])
+        end
+        raw_name = nb.to_string()
+        end_len = raw_name.len
+        while end_len > 0 and raw_name[end_len - 1] == 0
+          end_len -= 1
+        end
+        name = raw_name.slice(0, end_len).to_string
+        lfn_parts = Array[String].new()
+      else
+        name = decode_short_name(rec.slice(0, 11))
+      end
+
+      if name.len == 0 or name == "." or name == ".."
+        off += 32
+        next
+      end
+
+      rel = name
+      if prefix.len > 0
+        rel = "#{prefix}/#{name}"
+      end
+
+      clus_hi = binary.get_u16_le(rec, 20).to_u32
+      clus_lo = binary.get_u16_le(rec, 26).to_u32
+      first_clus = clus_lo
+      if @kind == fat_type_32
+        first_clus = first_clus | (clus_hi << 16)
+      end
+      file_size = binary.get_u32_le(rec, 28)
+
+      if (attr & 0x10) != 0
+        if first_clus >= 2
+          sub_res = self.read_cluster_chain(first_clus, 0)
+          match sub_res
+          when .ok(sub_data)
+            self.walk_dir_data(sub_data.as_slice, rel, depth + 1, max_file_bytes, out)
+          when .err(_)
+          end
+        end
+        off += 32
+        next
+      end
+
+      if max_file_bytes > 0 and file_size > max_file_bytes
+        off += 32
+        next
+      end
+      if file_size == 0
+        out.push(FatFileBlob.new(rel, Array[U8].new()))
+        off += 32
+        next
+      end
+      d_res = self.read_cluster_chain(first_clus, file_size)
+      match d_res
+      when .ok(data)
+        out.push(FatFileBlob.new(rel, data))
+      when .err(_)
+      end
+      off += 32
+    end
+  end
+
+  def read_all_files(max_file_bytes: U32) -> Result[Array[FatFileBlob], String]
+    out = Array[FatFileBlob].new()
+    if @kind == fat_type_32
+      root_data = self.read_cluster_chain(@root_clus, 0)?
+      self.walk_dir_data(root_data.as_slice, "", 0, max_file_bytes, out)
+    else
+      root_len = (@root_dir_secs * @bytes_per_sec.to_u64).to_usize
+      root_buf = Heap.alloc_slice[U8](root_len)
+      defer Heap.free_slice(root_buf)
+      _ = @dev.read_exact_at(root_buf, (@root_dir_start_sec * @bytes_per_sec.to_u64).to_i64)?
+      self.walk_dir_data(root_buf, "", 0, max_file_bytes, out)
+    end
+    Result[Array[FatFileBlob], String].ok(out)
+  end
+end
+
+def open_fat_reader(dev: BlockDev, size: I64) -> Result[FatReader, String]
+  if size < 512
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+  bpb = StaticArray[U8, 512].zero()
+  _ = dev.read_exact_at(bpb.as_slice, 0)?
+  if bpb[510] != 0x55 or bpb[511] != 0xAA
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+
+  bytes_per_sec = binary.get_u16_le(bpb.as_slice, 11).to_u32
+  sec_per_clus = bpb[13].to_u32
+  reserved_secs = binary.get_u16_le(bpb.as_slice, 14).to_u32
+  num_fats = bpb[16].to_u32
+  root_ent_cnt = binary.get_u16_le(bpb.as_slice, 17).to_u32
+  tot_sec16 = binary.get_u16_le(bpb.as_slice, 19).to_u32
+  fat_sz16 = binary.get_u16_le(bpb.as_slice, 22).to_u32
+  tot_sec32 = binary.get_u32_le(bpb.as_slice, 32)
+  fat_sz32 = binary.get_u32_le(bpb.as_slice, 36)
+  root_clus = binary.get_u32_le(bpb.as_slice, 44)
+
+  if bytes_per_sec != 512 and bytes_per_sec != 1024 and bytes_per_sec != 2048 and bytes_per_sec != 4096
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+  if sec_per_clus == 0 or (sec_per_clus & (sec_per_clus - 1)) != 0 or reserved_secs == 0 or num_fats == 0
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+
+  tot_sec = tot_sec16
+  if tot_sec == 0
+    tot_sec = tot_sec32
+  end
+  fat_secs = fat_sz16
+  if fat_secs == 0
+    fat_secs = fat_sz32
+  end
+  if tot_sec == 0 or fat_secs == 0
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+
+  root_dir_secs = ((root_ent_cnt.to_u64 * 32) + bytes_per_sec.to_u64 - 1) / bytes_per_sec.to_u64
+  root_dir_start_sec = reserved_secs.to_u64 + num_fats.to_u64 * fat_secs.to_u64
+  data_start_sec = root_dir_start_sec + root_dir_secs
+  if tot_sec.to_u64 <= data_start_sec
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+  data_secs = tot_sec.to_u64 - data_start_sec
+  total_clusters = (data_secs / sec_per_clus.to_u64).to_u32
+
+  kind = fat_type_32
+  if total_clusters < 4085
+    kind = fat_type_12
+  elsif total_clusters < 65525
+    kind = fat_type_16
+  end
+
+  fat_byte_len = fat_secs.to_i64 * bytes_per_sec.to_i64
+  fat_off = reserved_secs.to_i64 * bytes_per_sec.to_i64
+  if fat_byte_len <= 0 or fat_byte_len > 32 * 1024 * 1024 or fat_off + fat_byte_len > size
+    return Result[FatReader, String].err("not a valid FAT12/FAT16/FAT32 filesystem")
+  end
+
+  fat_bytes = Heap.alloc_slice[U8](fat_byte_len.to_usize)
+  r_res = dev.read_exact_at(fat_bytes, fat_off)
+  match r_res
+  when .ok(_)
+  when .err(e)
+    Heap.free_slice(fat_bytes)
+    return Result[FatReader, String].err(e)
+  end
+
+  Result[FatReader, String].ok(FatReader.new(
+    dev, size, kind, bytes_per_sec, sec_per_clus, reserved_secs, num_fats, root_ent_cnt,
+    fat_secs, root_clus, root_dir_start_sec, root_dir_secs, data_start_sec,
+    bytes_per_sec * sec_per_clus, total_clusters, fat_bytes
+  ))
+end

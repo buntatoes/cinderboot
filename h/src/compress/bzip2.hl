@@ -1,0 +1,720 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Streaming bzip2 decoder (supports block sizes 100k-900k and concatenated streams).
+
+import "std/result"
+import "std/fs"
+
+const bz_in_cap: Usize = 16384
+const bz_max_alpha: Usize = 258
+const bz_max_code_len: Usize = 20
+
+class BzCrc32
+  table: StaticArray[U32, 256]
+  state: U32
+
+  def initialize()
+    @table = StaticArray[U32, 256].zero()
+    @state = 0xFFFFFFFF
+    i: Usize = 0
+    while i < 256
+      c: U32 = i.to_u32 << 24
+      bit: I32 = 0
+      while bit < 8
+        if (c & 0x80000000) != 0
+          c = (c << 1) ^ 0x04C11DB7
+        else
+          c = c << 1
+        end
+        bit += 1
+      end
+      @table[i] = c
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def reset() -> Void
+    @state = 0xFFFFFFFF
+  end
+
+  @[nogc]
+  def update_byte(b: U8) -> Void
+    idx = (((@state >> 24) ^ b.to_u32) & 0xFF).to_usize
+    @state = (@state << 8) ^ @table[idx]
+  end
+
+  @[nogc]
+  def finish() -> U32
+    @state ^ 0xFFFFFFFF
+  end
+end
+
+class BzHuffTree
+  min_len: U32
+  max_len: U32
+  limit: StaticArray[I32, 22]
+  base: StaticArray[I32, 22]
+  perm: StaticArray[U16, 258]
+
+  def initialize()
+    @min_len = 0
+    @max_len = 0
+    @limit = StaticArray[I32, 22].zero()
+    @base = StaticArray[I32, 22].zero()
+    @perm = StaticArray[U16, 258].zero()
+  end
+
+  @[nogc]
+  def build(lens: Slice[U8], alpha_size: Usize) -> Bool
+    mn: U32 = 21
+    mx: U32 = 0
+    counts = StaticArray[I32, 22].zero()
+
+    s: Usize = 0
+    while s < alpha_size
+      ln = lens[s].to_u32
+      if ln < 1 or ln > 20
+        return false
+      end
+      if ln < mn
+        mn = ln
+      end
+      if ln > mx
+        mx = ln
+      end
+      counts[ln.to_usize] = counts[ln.to_usize] + 1
+      s += 1
+    end
+
+    if mx == 0 or mn > mx
+      return false
+    end
+
+    @min_len = mn
+    @max_len = mx
+
+    pp: Usize = 0
+    l = mn
+    while l <= mx
+      s = 0
+      while s < alpha_size
+        if lens[s].to_u32 == l
+          @perm[pp] = s.to_u16
+          pp += 1
+        end
+        s += 1
+      end
+      l += 1
+    end
+
+    code: I32 = 0
+    perm_off: I32 = 0
+    l = mn
+    while l <= mx
+      cnt = counts[l.to_usize]
+      if cnt == 0
+        @limit[l.to_usize] = code - 1
+        @base[l.to_usize] = code - perm_off
+      else
+        @limit[l.to_usize] = code + cnt - 1
+        @base[l.to_usize] = code - perm_off
+      end
+      perm_off += cnt
+      code = (code + cnt) << 1
+      l += 1
+    end
+    true
+  end
+end
+
+class Bzip2Reader
+  file: File?
+  src_slice: Slice[U8]
+  src_pos: Usize
+  has_slice: Bool
+
+  in_buf: Slice[U8]
+  in_pos: Usize
+  in_len: Usize
+  in_eof: Bool
+
+  bit_buf: U64
+  bit_cnt: U32
+
+  block_size: Usize
+  tt: Slice[U32]
+  tt_cap: Usize
+  freed: Bool
+
+  # Current block BWT + RLE1 output state.
+  header_read: Bool
+  eof: Bool
+  in_block: Bool
+  bwt_pos: Usize
+  bwt_rem: Usize
+  rle_prev: I32
+  rle_run: I32
+  rle_rem: I32
+  rle_byte: U8
+
+  crc: BzCrc32
+  want_block_crc: U32
+  combined_crc: U32
+
+  trees: Array[BzHuffTree]
+
+  def initialize(@file: File?, @src_slice: Slice[U8], @has_slice: Bool)
+    @src_pos = 0
+    @in_buf = Heap.alloc_slice[U8](bz_in_cap)
+    @in_pos = 0
+    @in_len = 0
+    @in_eof = false
+
+    @bit_buf = 0
+    @bit_cnt = 0
+
+    @block_size = 0
+    @tt = Heap.alloc_slice[U32](1)
+    @tt_cap = 1
+    @freed = false
+
+    @header_read = false
+    @eof = false
+    @in_block = false
+    @bwt_pos = 0
+    @bwt_rem = 0
+    @rle_prev = -1
+    @rle_run = 0
+    @rle_rem = 0
+    @rle_byte = 0
+
+    @crc = BzCrc32.new()
+    @want_block_crc = 0
+    @combined_crc = 0
+
+    @trees = Array[BzHuffTree].new()
+    ti: I32 = 0
+    while ti < 6
+      @trees.push(BzHuffTree.new())
+      ti += 1
+    end
+  end
+
+  def close() -> Void
+    if !@freed
+      Heap.free_slice(@in_buf)
+      Heap.free_slice(@tt)
+      @freed = true
+    end
+  end
+
+  def ensure_tt_cap(need: Usize) -> Void
+    if need <= @tt_cap
+      return
+    end
+    Heap.free_slice(@tt)
+    @tt = Heap.alloc_slice[U32](need)
+    @tt_cap = need
+  end
+
+  def refill_input() -> Result[Bool, String]
+    if @in_pos < @in_len
+      return Result[Bool, String].ok(true)
+    end
+    if @in_eof
+      return Result[Bool, String].ok(false)
+    end
+    if @has_slice
+      if @src_pos >= @src_slice.len
+        @in_eof = true
+        return Result[Bool, String].ok(false)
+      end
+      rem = @src_slice.len - @src_pos
+      take = rem
+      if take > bz_in_cap
+        take = bz_in_cap
+      end
+      i: Usize = 0
+      while i < take
+        @in_buf[i] = @src_slice[@src_pos + i]
+        i += 1
+      end
+      @src_pos += take
+      @in_pos = 0
+      @in_len = take
+      return Result[Bool, String].ok(true)
+    end
+
+    f = @file
+    if f == nil
+      @in_eof = true
+      return Result[Bool, String].ok(false)
+    end
+    n = f.read(@in_buf)?
+    if n == 0
+      @in_eof = true
+      return Result[Bool, String].ok(false)
+    end
+    @in_pos = 0
+    @in_len = n
+    Result[Bool, String].ok(true)
+  end
+
+  def next_in_byte() -> Result[I32, String]
+    if @in_pos >= @in_len
+      ok = self.refill_input()?
+      if !ok
+        return Result[I32, String].ok(-1)
+      end
+    end
+    b = @in_buf[@in_pos].to_i32
+    @in_pos += 1
+    Result[I32, String].ok(b)
+  end
+
+  def read_bits_opt(n: U32) -> Result[I64, String]
+    if n == 0
+      return Result[I64, String].ok(0)
+    end
+    while @bit_cnt < n
+      b = self.next_in_byte()?
+      if b < 0
+        return Result[I64, String].ok(-1)
+      end
+      @bit_buf = (@bit_buf << 8) | b.to_u64
+      @bit_cnt += 8
+    end
+    shift = @bit_cnt - n
+    one: U64 = 1
+    mask = (one << n.to_u64) - 1
+    val = ((@bit_buf >> shift.to_u64) & mask).to_i64
+    @bit_cnt = shift
+    if @bit_cnt == 0
+      @bit_buf = 0
+    else
+      @bit_buf = @bit_buf & ((one << @bit_cnt.to_u64) - 1)
+    end
+    Result[I64, String].ok(val)
+  end
+
+  def read_bits(n: U32) -> Result[U32, String]
+    v = self.read_bits_opt(n)?
+    if v < 0
+      return Result[U32, String].err("unexpected EOF in bzip2 bitstream")
+    end
+    Result[U32, String].ok(v.to_u32)
+  end
+
+  def read_bit() -> Result[U32, String]
+    if @bit_cnt == 0
+      b = self.next_in_byte()?
+      if b < 0
+        return Result[U32, String].err("unexpected EOF in bzip2 bitstream")
+      end
+      @bit_buf = b.to_u64
+      @bit_cnt = 8
+    end
+    @bit_cnt -= 1
+    bit = ((@bit_buf >> @bit_cnt.to_u64) & 1).to_u32
+    Result[U32, String].ok(bit)
+  end
+
+  def align_byte() -> Void
+    drop = @bit_cnt & 7
+    if drop > 0
+      @bit_cnt -= drop
+      if @bit_cnt == 0
+        @bit_buf = 0
+      else
+        one: U64 = 1
+        @bit_buf = @bit_buf & ((one << @bit_cnt.to_u64) - 1)
+      end
+    end
+  end
+
+  def decode_huff(tree: BzHuffTree) -> Result[I32, String]
+    l = tree.min_len
+    v = self.read_bits(l)?.to_i32
+    while v > tree.limit[l.to_usize]
+      l += 1
+      if l > tree.max_len
+        return Result[I32, String].err("invalid bzip2 Huffman code")
+      end
+      bit = self.read_bit()?.to_i32
+      v = (v << 1) | bit
+    end
+    idx = v - tree.base[l.to_usize]
+    if idx < 0 or idx >= bz_max_alpha.to_i32
+      return Result[I32, String].err("bzip2 Huffman symbol index out of range")
+    end
+    Result[I32, String].ok(tree.perm[idx.to_usize].to_i32)
+  end
+
+  def read_stream_header(allow_eof: Bool) -> Result[Bool, String]
+    b0 = self.read_bits_opt(8)?
+    if b0 < 0
+      if allow_eof
+        @eof = true
+        return Result[Bool, String].ok(false)
+      end
+      return Result[Bool, String].err("unexpected EOF reading bzip2 header")
+    end
+    b1 = self.read_bits(8)?
+    b2 = self.read_bits(8)?
+    lvl = self.read_bits(8)?
+    if b0 != 0x42 or b1 != 0x5A or b2 != 0x68
+      return Result[Bool, String].err("invalid bzip2 magic")
+    end
+    if lvl < 0x31 or lvl > 0x39
+      return Result[Bool, String].err("invalid bzip2 block size level")
+    end
+    @block_size = (lvl - 0x30).to_usize * 100000
+    self.ensure_tt_cap(@block_size)
+    @combined_crc = 0
+    @header_read = true
+    Result[Bool, String].ok(true)
+  end
+
+  def load_next_block() -> Result[Bool, String]
+    if !@header_read
+      ok = self.read_stream_header(false)?
+      if !ok
+        return Result[Bool, String].ok(false)
+      end
+    end
+
+    while true
+      hi = self.read_bits(24)?.to_u64
+      lo = self.read_bits(24)?.to_u64
+      magic = (hi << 24) | lo
+
+      if magic == 0x177245385090
+        # End-of-stream marker followed by 32-bit combined CRC.
+        stored_crc = self.read_bits(32)?
+        if @combined_crc != stored_crc
+          return Result[Bool, String].err("bzip2 combined CRC mismatch")
+        end
+        self.align_byte()
+        has_next = self.read_stream_header(true)?
+        if !has_next
+          return Result[Bool, String].ok(false)
+        end
+        next
+      end
+
+      if magic != 0x314159265359
+        return Result[Bool, String].err("invalid bzip2 block magic")
+      end
+
+      @want_block_crc = self.read_bits(32)?
+      randomized = self.read_bit()?
+      if randomized != 0
+        return Result[Bool, String].err("unsupported legacy randomized bzip2 block")
+      end
+      orig_ptr = self.read_bits(24)?.to_usize
+
+      # Symbol usage bitmap (16 x 16).
+      mtf = StaticArray[U8, 256].zero()
+      num_in_use: Usize = 0
+      h1 = self.read_bits(16)?
+      g: U32 = 0
+      while g < 16
+        if ((h1 >> (15 - g)) & 1) != 0
+          h2 = self.read_bits(16)?
+          b: U32 = 0
+          while b < 16
+            if ((h2 >> (15 - b)) & 1) != 0
+              mtf[num_in_use] = (g * 16 + b).to_u8
+              num_in_use += 1
+            end
+            b += 1
+          end
+        end
+        g += 1
+      end
+      if num_in_use == 0
+        return Result[Bool, String].err("bzip2 block has empty symbol set")
+      end
+      alpha_size = num_in_use + 2
+      eob_sym = (num_in_use + 1).to_i32
+
+      num_trees = self.read_bits(3)?.to_usize
+      if num_trees < 2 or num_trees > 6
+        return Result[Bool, String].err("invalid bzip2 Huffman tree count")
+      end
+      num_selectors = self.read_bits(15)?.to_usize
+      if num_selectors == 0
+        return Result[Bool, String].err("bzip2 block has zero selectors")
+      end
+
+      # Decode selector list via MTF.
+      sel_mtf = StaticArray[U8, 6].zero()
+      si: Usize = 0
+      while si < num_trees
+        sel_mtf[si] = si.to_u8
+        si += 1
+      end
+      selectors = Array[U8].new()
+      si = 0
+      while si < num_selectors
+        j: Usize = 0
+        while self.read_bit()? != 0
+          j += 1
+          if j >= num_trees
+            return Result[Bool, String].err("bzip2 selector index out of range")
+          end
+        end
+        picked = sel_mtf[j]
+        k = j
+        while k > 0
+          sel_mtf[k] = sel_mtf[k - 1]
+          k -= 1
+        end
+        sel_mtf[0] = picked
+        selectors.push(picked)
+        si += 1
+      end
+
+      # Decode Huffman tree code lengths.
+      lens = StaticArray[U8, 258].zero()
+      t: Usize = 0
+      while t < num_trees
+        curr = self.read_bits(5)?.to_i32
+        s: Usize = 0
+        while s < alpha_size
+          while self.read_bit()? != 0
+            if self.read_bit()? == 0
+              curr += 1
+            else
+              curr -= 1
+            end
+          end
+          if curr < 1 or curr > 20
+            return Result[Bool, String].err("bzip2 Huffman code length out of range")
+          end
+          lens[s] = curr.to_u8
+          s += 1
+        end
+        if !@trees[t].build(lens.as_slice, alpha_size)
+          return Result[Bool, String].err("invalid bzip2 Huffman tree")
+        end
+        t += 1
+      end
+
+      # Decode RLE0/1 + MTF symbols directly into @tt low bytes and frequency table.
+      cftab = StaticArray[Usize, 256].zero()
+      nblock: Usize = 0
+      group_no: Usize = 0
+      group_pos: I32 = 50
+      cur_tree = @trees[selectors[0].to_usize]
+
+      run_len: Usize = 0
+      run_power: Usize = 1
+
+      while true
+        if group_pos == 0
+          group_no += 1
+          if group_no >= num_selectors
+            return Result[Bool, String].err("bzip2 exceeded selector count")
+          end
+          cur_tree = @trees[selectors[group_no].to_usize]
+          group_pos = 50
+        end
+        group_pos -= 1
+
+        sym = self.decode_huff(cur_tree)?
+        if sym == 0 or sym == 1
+          add = (sym + 1).to_usize * run_power
+          run_len += add
+          if run_len > @block_size
+            return Result[Bool, String].err("bzip2 RLE0 run exceeds block size")
+          end
+          run_power = run_power << 1
+          next
+        end
+
+        if run_len > 0
+          ch = mtf[0]
+          if nblock + run_len > @block_size
+            return Result[Bool, String].err("bzip2 block overflow during RLE0 expansion")
+          end
+          cftab[ch.to_usize] = cftab[ch.to_usize] + run_len
+          ch_u32 = ch.to_u32
+          r: Usize = 0
+          while r < run_len
+            @tt[nblock] = ch_u32
+            nblock += 1
+            r += 1
+          end
+          run_len = 0
+          run_power = 1
+        end
+
+        if sym == eob_sym
+          break
+        end
+
+        mtf_idx = (sym - 1).to_usize
+        if mtf_idx >= num_in_use
+          return Result[Bool, String].err("bzip2 MTF index out of range")
+        end
+        ch = mtf[mtf_idx]
+        mk = mtf_idx
+        while mk > 0
+          mtf[mk] = mtf[mk - 1]
+          mk -= 1
+        end
+        mtf[0] = ch
+
+        if nblock >= @block_size
+          return Result[Bool, String].err("bzip2 block overflow")
+        end
+        @tt[nblock] = ch.to_u32
+        cftab[ch.to_usize] = cftab[ch.to_usize] + 1
+        nblock += 1
+      end
+
+      if nblock == 0
+        # Empty block: verify CRC and proceed to next block.
+        @crc.reset()
+        got = @crc.finish()
+        if got != @want_block_crc
+          return Result[Bool, String].err("bzip2 empty block CRC mismatch")
+        end
+        @combined_crc = ((@combined_crc << 1) | (@combined_crc >> 31)) ^ got
+        next
+      end
+
+      if orig_ptr >= nblock
+        return Result[Bool, String].err("bzip2 orig_ptr out of range")
+      end
+
+      # Inverse Burrows-Wheeler Transform: store successor index in upper 24 bits of @tt.
+      sum: Usize = 0
+      ci: Usize = 0
+      while ci < 256
+        cnt = cftab[ci]
+        cftab[ci] = sum
+        sum += cnt
+        ci += 1
+      end
+
+      bi: Usize = 0
+      while bi < nblock
+        ch = (@tt[bi] & 0xFF).to_usize
+        dst = cftab[ch]
+        cftab[ch] = dst + 1
+        @tt[dst] = @tt[dst] | (bi.to_u32 << 8)
+        bi += 1
+      end
+
+      @bwt_pos = (@tt[orig_ptr] >> 8).to_usize
+      @bwt_rem = nblock
+      @rle_prev = -1
+      @rle_run = 0
+      @rle_rem = 0
+      @rle_byte = 0
+      @crc.reset()
+      @in_block = true
+      return Result[Bool, String].ok(true)
+    end
+    Result[Bool, String].ok(false)
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @freed
+      return Result[Usize, String].err("Bzip2Reader is closed")
+    end
+    if @eof or out.len == 0
+      return Result[Usize, String].ok(0)
+    end
+
+    written: Usize = 0
+    while written < out.len
+      if !@in_block
+        has_blk = self.load_next_block()?
+        if !has_blk
+          break
+        end
+      end
+
+      # Drain pending RLE1 repetition bytes first.
+      while written < out.len and @rle_rem > 0
+        out[written] = @rle_byte
+        @crc.update_byte(@rle_byte)
+        written += 1
+        @rle_rem -= 1
+      end
+      if written >= out.len
+        break
+      end
+
+      if @bwt_rem == 0
+        got = @crc.finish()
+        if got != @want_block_crc
+          return Result[Usize, String].err("bzip2 block CRC mismatch")
+        end
+        @combined_crc = ((@combined_crc << 1) | (@combined_crc >> 31)) ^ got
+        @in_block = false
+        next
+      end
+
+      # Advance inverse BWT cursor.
+      entry = @tt[@bwt_pos]
+      b = (entry & 0xFF).to_u8
+      @bwt_pos = (entry >> 8).to_usize
+      @bwt_rem -= 1
+
+      if @rle_run == 4
+        # This byte is the RLE1 extra repeat count (0..255) for @rle_prev.
+        @rle_byte = @rle_prev.to_u8
+        @rle_rem = b.to_i32
+        @rle_prev = -1
+        @rle_run = 0
+        next
+      end
+
+      out[written] = b
+      @crc.update_byte(b)
+      written += 1
+
+      if b.to_i32 == @rle_prev
+        @rle_run += 1
+      else
+        @rle_prev = b.to_i32
+        @rle_run = 1
+      end
+    end
+
+    Result[Usize, String].ok(written)
+  end
+end
+
+def open_file(file: File) -> Bzip2Reader
+  empty = "".slice(0, 0)
+  Bzip2Reader.new(file, empty, false)
+end
+
+def from_slice(data: Slice[U8]) -> Bzip2Reader
+  Bzip2Reader.new(nil, data, true)
+end
+
+def decompress_slice(data: Slice[U8]) -> Result[Array[U8], String]
+  br = from_slice(data)
+  defer br.close()
+  out = Array[U8].new()
+  buf = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(buf)
+  while true
+    n = br.read(buf)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      out.push(buf[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end

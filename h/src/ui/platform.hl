@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Platform desktop app-window launcher and native file picker dialog (Linux and Windows).
+
+import "std/result"
+import "std/process" as process
+import "std/str" as str
+import "src/device/device" as device
+
+extern "C" def cb_win_pick_image_dialog(buf: Ptr[U8], cap: Usize) -> I64
+
+def open_app_window(url: String) -> Void
+  if device.is_windows()
+    cands = Array[String].new()
+    cands.push("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+    cands.push("C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe")
+    cands.push("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")
+    i: Usize = 0
+    while i < cands.len
+      lp = process.look_path(cands[i])
+      if lp != nil
+        argv = Array[String].new()
+        argv.push("--app=#{url}")
+        argv.push("--window-size=780,860")
+        match process.spawn_argv(lp, argv)
+        when .ok(_)
+          return
+        when .err(_)
+        end
+      end
+      i += 1
+    end
+    fb = Array[String].new()
+    fb.push("url.dll,FileProtocolHandler")
+    fb.push(url)
+    _ = process.spawn_argv("rundll32.exe", fb)
+    return
+  end
+
+  browsers = Array[String].new()
+  browsers.push("chromium")
+  browsers.push("google-chrome")
+  browsers.push("google-chrome-stable")
+  browsers.push("brave")
+  browsers.push("microsoft-edge")
+  browsers.push("vivaldi")
+
+  i: Usize = 0
+  while i < browsers.len
+    bp = process.look_path(browsers[i])
+    if bp != nil
+      argv = Array[String].new()
+      argv.push("--app=#{url}")
+      argv.push("--window-size=780,860")
+      match process.spawn_argv(bp, argv)
+      when .ok(_)
+        return
+      when .err(_)
+      end
+    end
+    i += 1
+  end
+
+  xdg = process.look_path("xdg-open")
+  if xdg != nil
+    argv = Array[String].new()
+    argv.push(url)
+    _ = process.spawn_argv(xdg, argv)
+  end
+end
+
+def pick_image_dialog() -> Result[String, String]
+  if device.is_windows()
+    buf = Heap.alloc_slice[U8](8192)
+    defer Heap.free_slice(buf)
+    n = cb_win_pick_image_dialog(buf.ptr, buf.len)
+    if n < 0
+      return Result[String, String].err("file dialog failed (err #{0 - n})")
+    end
+    if n == 0
+      return Result[String, String].ok("")
+    end
+    return Result[String, String].ok(buf.slice(0, n.to_usize).to_string)
+  end
+
+  kd = process.look_path("kdialog")
+  if kd != nil
+    argv = Array[String].new()
+    argv.push("--getopenfilename")
+    argv.push(".")
+    argv.push("Boot Images (*.iso *.img *.raw *.gz *.bz2 *.zip);;All Files (*)")
+    match process.capture(kd, argv)
+    when .ok(out)
+      if out.status == 0
+        return Result[String, String].ok(str.trim(out.stdout))
+      end
+      return Result[String, String].ok("")
+    when .err(_)
+      return Result[String, String].ok("")
+    end
+  end
+
+  zn = process.look_path("zenity")
+  if zn != nil
+    argv = Array[String].new()
+    argv.push("--file-selection")
+    argv.push("--title=Select Boot Image")
+    argv.push("--file-filter=Boot Images | *.iso *.img *.raw *.gz *.bz2 *.zip")
+    argv.push("--file-filter=All Files | *")
+    match process.capture(zn, argv)
+    when .ok(out)
+      if out.status == 0
+        return Result[String, String].ok(str.trim(out.stdout))
+      end
+      return Result[String, String].ok("")
+    when .err(_)
+      return Result[String, String].ok("")
+    end
+  end
+
+  Result[String, String].err("no native file dialog (kdialog/zenity) found")
+end

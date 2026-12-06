@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# RFC 1952 streaming gzip reader (header flags and concatenated multi-member streams).
+
+import "std/result"
+import "std/fs"
+import "src/hash/crc32" as crc32
+import "src/compress/flate" as flate
+
+class GzipReader
+  fl: FlateReader
+  crc: Crc32
+  isize: U32
+  eof: Bool
+  closed: Bool
+  has_pushed: Bool
+  pushed_byte: U8
+
+  def initialize(@fl: FlateReader)
+    @crc = Crc32.new()
+    @isize = 0
+    @eof = false
+    @closed = false
+    @has_pushed = false
+    @pushed_byte = 0
+  end
+
+  def pull_byte() -> Result[I32, String]
+    if @has_pushed
+      @has_pushed = false
+      return Result[I32, String].ok(@pushed_byte.to_i32)
+    end
+    @fl.pull_aligned_byte()
+  end
+
+  def read_header(allow_eof: Bool) -> Result[Bool, String]
+    id1 = self.pull_byte()?
+    if id1 < 0
+      if allow_eof
+        @eof = true
+        return Result[Bool, String].ok(false)
+      end
+      return Result[Bool, String].err("unexpected EOF reading gzip header")
+    end
+    id2 = self.pull_byte()?
+    cm = self.pull_byte()?
+    flg = self.pull_byte()?
+    if id2 < 0 or cm < 0 or flg < 0
+      return Result[Bool, String].err("truncated gzip header")
+    end
+    if id1 != 0x1F or id2 != 0x8B
+      return Result[Bool, String].err("invalid gzip magic")
+    end
+    if cm != 8
+      return Result[Bool, String].err("unsupported gzip compression method #{cm}")
+    end
+    # Skip MTIME (4), XFL (1), OS (1).
+    k: I32 = 0
+    while k < 6
+      b = self.pull_byte()?
+      if b < 0
+        return Result[Bool, String].err("truncated gzip header metadata")
+      end
+      k += 1
+    end
+
+    # FEXTRA (bit 2).
+    if (flg & 4) != 0
+      xl0 = self.pull_byte()?
+      xl1 = self.pull_byte()?
+      if xl0 < 0 or xl1 < 0
+        return Result[Bool, String].err("truncated gzip FEXTRA length")
+      end
+      xlen = xl0 | (xl1 << 8)
+      xi: I32 = 0
+      while xi < xlen
+        if self.pull_byte()? < 0
+          return Result[Bool, String].err("truncated gzip FEXTRA data")
+        end
+        xi += 1
+      end
+    end
+
+    # FNAME (bit 3): NUL-terminated original filename.
+    if (flg & 8) != 0
+      while true
+        b = self.pull_byte()?
+        if b < 0
+          return Result[Bool, String].err("truncated gzip FNAME")
+        end
+        if b == 0
+          break
+        end
+      end
+    end
+
+    # FCOMMENT (bit 4): NUL-terminated comment.
+    if (flg & 16) != 0
+      while true
+        b = self.pull_byte()?
+        if b < 0
+          return Result[Bool, String].err("truncated gzip FCOMMENT")
+        end
+        if b == 0
+          break
+        end
+      end
+    end
+
+    # FHCRC (bit 1): 2-byte header CRC16.
+    if (flg & 2) != 0
+      if self.pull_byte()? < 0 or self.pull_byte()? < 0
+        return Result[Bool, String].err("truncated gzip FHCRC")
+      end
+    end
+
+    @crc.reset()
+    @isize = 0
+    @fl.reset_stream()
+    Result[Bool, String].ok(true)
+  end
+
+  def verify_trailer() -> Result[Bool, String]
+    b0 = self.pull_byte()?
+    b1 = self.pull_byte()?
+    b2 = self.pull_byte()?
+    b3 = self.pull_byte()?
+    b4 = self.pull_byte()?
+    b5 = self.pull_byte()?
+    b6 = self.pull_byte()?
+    b7 = self.pull_byte()?
+    if b0 < 0 or b1 < 0 or b2 < 0 or b3 < 0 or b4 < 0 or b5 < 0 or b6 < 0 or b7 < 0
+      return Result[Bool, String].err("truncated gzip trailer")
+    end
+    want_crc: U32 = b0.to_u32 | (b1.to_u32 << 8) | (b2.to_u32 << 16) | (b3.to_u32 << 24)
+    want_sz: U32 = b4.to_u32 | (b5.to_u32 << 8) | (b6.to_u32 << 16) | (b7.to_u32 << 24)
+    got_crc = @crc.finish()
+    if got_crc != want_crc
+      return Result[Bool, String].err("gzip CRC32 mismatch")
+    end
+    if @isize != want_sz
+      return Result[Bool, String].err("gzip ISIZE mismatch")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @closed
+      return Result[Usize, String].err("GzipReader is closed")
+    end
+    if @eof or out.len == 0
+      return Result[Usize, String].ok(0)
+    end
+
+    while true
+      n = @fl.read(out)?
+      if n > 0
+        @crc.update(out.slice(0, n))
+        @isize = @isize + n.to_u32
+        return Result[Usize, String].ok(n)
+      end
+      _ = self.verify_trailer()?
+      has_next = self.read_header(true)?
+      if !has_next
+        return Result[Usize, String].ok(0)
+      end
+    end
+    Result[Usize, String].ok(0)
+  end
+
+  def close() -> Void
+    if !@closed
+      @fl.close()
+      @closed = true
+    end
+  end
+end
+
+def open_file(file: File) -> Result[GzipReader, String]
+  gr = GzipReader.new(flate.from_file(file))
+  res = gr.read_header(false)
+  match res
+  when .ok(_)
+    Result[GzipReader, String].ok(gr)
+  when .err(e)
+    gr.close()
+    Result[GzipReader, String].err(e)
+  end
+end
+
+def from_slice(data: Slice[U8]) -> Result[GzipReader, String]
+  gr = GzipReader.new(flate.from_slice(data))
+  res = gr.read_header(false)
+  match res
+  when .ok(_)
+    Result[GzipReader, String].ok(gr)
+  when .err(e)
+    gr.close()
+    Result[GzipReader, String].err(e)
+  end
+end
+
+def decompress_slice(data: Slice[U8]) -> Result[Array[U8], String]
+  gr = from_slice(data)?
+  defer gr.close()
+  out = Array[U8].new()
+  buf = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(buf)
+  while true
+    n = gr.read(buf)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      out.push(buf[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end

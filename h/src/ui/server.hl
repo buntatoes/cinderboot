@@ -1,0 +1,621 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Local loopback HTTP + concurrent SSE desktop UI server with strict Host and token checks.
+
+import "std/result"
+import "std/http" as http
+import "std/net" as net
+import "std/json" as json
+import "std/map"
+import "std/process" as process
+import "std/rand" as rand
+import "std/str" as str
+import "std/time" as time
+import "std/thread" as thread
+import "std/io"
+import "src/version/version" as ver
+import "src/device/types" as dtype
+import "src/device/device" as device
+import "src/image/detect" as detect
+import "src/flash/job" as job
+import "src/elevate/elevate" as elevate
+import "src/ui/platform" as platform
+
+class RunOptions
+  port: U16
+  no_open: Bool
+  icon_svg: Slice[U8]
+
+  def initialize(@port: U16, @no_open: Bool, @icon_svg: Slice[U8])
+  end
+end
+
+def replace_all_str(src: String, needle: String, repl: String) -> String
+  if needle.len == 0
+    return src
+  end
+  out = ByteBuf.new()
+  pos: Usize = 0
+  while pos < src.len
+    rest = src.slice(pos, src.len).to_string
+    idx = str.index_of(rest, needle)
+    if idx == nil
+      out.write_str(rest)
+      break
+    end
+    out.write_slice(src.slice(pos, pos + idx))
+    out.write_str(repl)
+    pos += idx + needle.len
+  end
+  out.to_string()
+end
+
+def drive_to_json(d: Drive, include_display_label: Bool) -> JsonValue
+  fields = Array[JsonField].new()
+  fields.push(JsonField.new("id", json.j_str(d.id)))
+  fields.push(JsonField.new("device_path", json.j_str(d.device_path)))
+  fields.push(JsonField.new("model", json.j_str(d.model)))
+  fields.push(JsonField.new("vendor", json.j_str(d.vendor)))
+  if d.serial.len > 0
+    fields.push(JsonField.new("serial", json.j_str(d.serial)))
+  end
+  fields.push(JsonField.new("size_bytes", json.j_int(d.size_bytes.to_i64)))
+  fields.push(JsonField.new("sector_size", json.j_int(d.sector_size.to_i64)))
+  fields.push(JsonField.new("bus_type", json.j_str(d.bus_type)))
+  fields.push(JsonField.new("removable", json.j_bool(d.removable)))
+  fields.push(JsonField.new("is_usb", json.j_bool(d.is_usb)))
+  fields.push(JsonField.new("is_system_disk", json.j_bool(d.is_system_disk)))
+  if d.mount_points.len > 0
+    mps = Array[JsonValue].new()
+    i: Usize = 0
+    while i < d.mount_points.len
+      mps.push(json.j_str(d.mount_points[i]))
+      i += 1
+    end
+    fields.push(JsonField.new("mount_points", json.j_arr(mps)))
+  end
+  if d.drive_letters.len > 0
+    dls = Array[JsonValue].new()
+    i: Usize = 0
+    while i < d.drive_letters.len
+      dls.push(json.j_str(d.drive_letters[i]))
+      i += 1
+    end
+    fields.push(JsonField.new("drive_letters", json.j_arr(dls)))
+  end
+  if d.disk_number > 0
+    fields.push(JsonField.new("disk_number", json.j_int(d.disk_number.to_i64)))
+  end
+  if include_display_label
+    fields.push(JsonField.new("display_label", json.j_str(d.display_label())))
+  end
+  json.j_obj(fields)
+end
+
+def image_info_to_json(info: ImageInfo, include_size_human: Bool) -> JsonValue
+  fields = Array[JsonField].new()
+  fields.push(JsonField.new("path", json.j_str(info.path)))
+  fields.push(JsonField.new("file_name", json.j_str(info.file_name)))
+  fields.push(JsonField.new("size_bytes", json.j_int(info.size_bytes)))
+  fields.push(JsonField.new("kind", json.j_str(info.kind)))
+  if info.iso_format.len > 0
+    fields.push(JsonField.new("iso_format", json.j_str(info.iso_format)))
+  end
+  if info.volume_label.len > 0
+    fields.push(JsonField.new("volume_label", json.j_str(info.volume_label)))
+  end
+  fields.push(JsonField.new("has_efi", json.j_bool(info.has_efi)))
+  fields.push(JsonField.new("has_hybrid_mbr", json.j_bool(info.has_hybrid_mbr)))
+  fields.push(JsonField.new("has_gpt", json.j_bool(info.has_gpt)))
+  if info.install_wim_path.len > 0
+    fields.push(JsonField.new("install_wim_path", json.j_str(info.install_wim_path)))
+  end
+  if info.install_wim_bytes > 0
+    fields.push(JsonField.new("install_wim_bytes", json.j_int(info.install_wim_bytes.to_i64)))
+  end
+  fields.push(JsonField.new("requires_wim_split", json.j_bool(info.requires_wim_split)))
+  if info.distro_family.len > 0
+    fields.push(JsonField.new("distro_family", json.j_str(info.distro_family)))
+  end
+  if info.distro_badge.len > 0
+    fields.push(JsonField.new("distro_badge", json.j_str(info.distro_badge)))
+  end
+  fields.push(JsonField.new("recommended_mode", json.j_str(info.recommended_mode)))
+  fields.push(JsonField.new("summary", json.j_str(info.summary)))
+  if include_size_human
+    fields.push(JsonField.new("size_human", json.j_str(dtype.format_bytes(info.size_bytes.to_u64))))
+  end
+  json.j_obj(fields)
+end
+
+# Bounded thread-safe SSE subscriber queue that preserves terminal Done events when full.
+class EventSub
+  id: I64
+  mtx: Mutex
+  cv: CondVar
+  items: Array[ProgressEvent]
+  cap: Usize
+  closed: Bool
+
+  def initialize(@cap: Usize = 64)
+    @id = 0
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @items = Array[ProgressEvent].new()
+    @closed = false
+  end
+
+  def push_event(ev: ProgressEvent) -> Void
+    @mtx.lock()
+    if !@closed
+      if @items.len < @cap
+        @items.push(ev)
+      elsif ev.done
+        # Evict oldest non-terminal tick so final Done/Error event always lands.
+        if @items.len > 0
+          shifted = Array[ProgressEvent].new()
+          i: Usize = 1
+          while i < @items.len
+            shifted.push(@items[i])
+            i += 1
+          end
+          shifted.push(ev)
+          @items = shifted
+        else
+          @items.push(ev)
+        end
+      end
+      @cv.signal()
+    end
+    @mtx.unlock()
+  end
+
+  def pop_blocking() -> ProgressEvent?
+    @mtx.lock()
+    while @items.len == 0 and !@closed
+      @cv.wait(@mtx)
+    end
+    if @items.len > 0
+      ev = @items[0]
+      rest = Array[ProgressEvent].new()
+      i: Usize = 1
+      while i < @items.len
+        rest.push(@items[i])
+        i += 1
+      end
+      @items = rest
+      @mtx.unlock()
+      return ev
+    end
+    @mtx.unlock()
+    nil
+  end
+
+  def close() -> Void
+    @mtx.lock()
+    @closed = true
+    @cv.broadcast()
+    @mtx.unlock()
+  end
+end
+
+class ServerState
+  token: String
+  host: String
+  port: U16
+  icon_svg: Slice[U8]
+  index_raw: String
+  srv: HttpServer?
+
+  mtx: Mutex
+  active: Bool
+  cancel_tok: CancelToken?
+  subs: Array[EventSub]
+  next_sub_id: I64
+  stopping: Bool
+
+  def initialize(@token: String, @host: String, @port: U16, @icon_svg: Slice[U8], @index_raw: String, @srv: HttpServer?)
+    @mtx = Mutex.new()
+    @active = false
+    @cancel_tok = nil
+    @subs = Array[EventSub].new()
+    @next_sub_id = 1
+    @stopping = false
+  end
+
+  def is_stopping() -> Bool
+    @mtx.lock()
+    s = @stopping
+    @mtx.unlock()
+    s
+  end
+
+  def add_sub(sub: EventSub) -> Void
+    @mtx.lock()
+    sub.id = @next_sub_id
+    @next_sub_id += 1
+    @subs.push(sub)
+    @mtx.unlock()
+  end
+
+  def remove_sub(sub: EventSub) -> Void
+    @mtx.lock()
+    kept = Array[EventSub].new()
+    i: Usize = 0
+    while i < @subs.len
+      if @subs[i].id != sub.id
+        kept.push(@subs[i])
+      end
+      i += 1
+    end
+    @subs = kept
+    @mtx.unlock()
+  end
+
+  def broadcast(ev: ProgressEvent) -> Void
+    @mtx.lock()
+    i: Usize = 0
+    while i < @subs.len
+      @subs[i].push_event(ev)
+      i += 1
+    end
+    @mtx.unlock()
+  end
+
+  def trigger_shutdown() -> Void
+    @mtx.lock()
+    ct = @cancel_tok
+    if ct != nil
+      ct.cancel()
+    end
+    already = @stopping
+    @stopping = true
+    i: Usize = 0
+    while i < @subs.len
+      @subs[i].close()
+      i += 1
+    end
+    @mtx.unlock()
+
+    if !already
+      sv = @srv
+      if sv != nil
+        wake_port = @port
+        _ = thread.spawn(fn() -> Void do
+          time.sleep_ms(100)
+          # Connect once to unblock accept() on Linux where close() alone does not wake accept().
+          match net.tcp_connect("127.0.0.1", wake_port)
+          when .ok(wake)
+            wake.close()
+          when .err(_)
+          end
+          sv.close()
+        end)
+      end
+    end
+  end
+
+  def make_json_resp(status: I32, reason: String, val: JsonValue) -> HttpResponse
+    r = HttpResponse.new(status, reason, "application/json", json.stringify(val))
+    self.apply_security_headers(r)
+    r
+  end
+
+  def make_json_err(status: I32, reason: String, msg: String) -> HttpResponse
+    fs = Array[JsonField].new()
+    fs.push(JsonField.new("error", json.j_str(msg)))
+    self.make_json_resp(status, reason, json.j_obj(fs))
+  end
+
+  def apply_security_headers(resp: HttpResponse) -> Void
+    resp.set_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:")
+    resp.set_header("X-Content-Type-Options", "nosniff")
+    resp.set_header("Cache-Control", "no-store")
+  end
+
+  def check_auth(req: HttpRequest) -> Bool
+    tok = req.header("X-Cinderboot-Token")
+    tok != nil and tok == @token
+  end
+
+  def handle_request(req: HttpRequest) -> HttpResponse
+    # Strict Host header validation against DNS rebinding attacks.
+    req_host = req.header("Host")
+    if req_host == nil or req_host != @host
+      r = HttpResponse.new(403, "Forbidden", "text/plain; charset=utf-8", "invalid host\n")
+      return r
+    end
+
+    if req.path == "/"
+      r = HttpResponse.new(200, "OK", "text/html; charset=utf-8", @index_raw)
+      self.apply_security_headers(r)
+      return r
+    end
+
+    if req.path == "/icon.svg"
+      r = http.ok_bytes("image/svg+xml", @icon_svg)
+      self.apply_security_headers(r)
+      return r
+    end
+
+    if req.path == "/api/drives"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      inc_p = req.query_param("include_fixed")
+      inc = inc_p != nil and inc_p == "1"
+      d_res = device.list_removable(ListOptions.new(inc))
+      match d_res
+      when .ok(drives)
+        arr = Array[JsonValue].new()
+        i: Usize = 0
+        while i < drives.len
+          arr.push(drive_to_json(drives[i], true))
+          i += 1
+        end
+        return self.make_json_resp(200, "OK", json.j_arr(arr))
+      when .err(e)
+        return self.make_json_err(500, "Internal Server Error", e)
+      end
+    end
+
+    if req.path == "/api/pick-image"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      p_res = platform.pick_image_dialog()
+      match p_res
+      when .ok(p)
+        fs = Array[JsonField].new()
+        fs.push(JsonField.new("path", json.j_str(p)))
+        return self.make_json_resp(200, "OK", json.j_obj(fs))
+      when .err(e)
+        return self.make_json_err(400, "Bad Request", e)
+      end
+    end
+
+    if req.path == "/api/inspect"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      v_res = json.parse(req.body)
+      match v_res
+      when .ok(v)
+        p_opt = json.obj_get_str(v, "path")
+        if p_opt == nil
+          return self.make_json_err(400, "Bad Request", "invalid request body")
+        end
+        i_res = detect.inspect(str.trim(p_opt))
+        match i_res
+        when .ok(info)
+          return self.make_json_resp(200, "OK", image_info_to_json(info, true))
+        when .err(e)
+          return self.make_json_err(400, "Bad Request", e)
+        end
+      when .err(_)
+        return self.make_json_err(400, "Bad Request", "invalid request body")
+      end
+    end
+
+    if req.path == "/api/flash"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      s_res = job.parse_job_spec_json(req.body)
+      match s_res
+      when .ok(spec)
+        @mtx.lock()
+        if @active
+          @mtx.unlock()
+          return self.make_json_err(409, "Conflict", "a flash job is already running")
+        end
+        ct = CancelToken.new()
+        @active = true
+        @cancel_tok = ct
+        @mtx.unlock()
+
+        st_ref = self
+        _ = thread.spawn(fn() -> Void do
+          sink = job.new_recording_sink()
+          done_flag = BoolBox.new(false)
+          pump = thread.spawn(fn() -> Void do
+            cursor: Usize = 0
+            while true
+              finished = done_flag.get()
+              batch = sink.snapshot_from(cursor)
+              bi: Usize = 0
+              while bi < batch.len
+                st_ref.broadcast(batch[bi])
+                cursor += 1
+                bi += 1
+              end
+              if finished
+                break
+              end
+              time.sleep_ms(30)
+            end
+          end)
+
+          run_res = elevate.run_flash(ct, spec, sink)
+          done_flag.set(true)
+          _ = pump.join()
+
+          # Ensure any final recorded event was forwarded.
+          saw_terminal = false
+          all_ev = sink.snapshot_from(0)
+          ai: Usize = 0
+          while ai < all_ev.len
+            if all_ev[ai].done
+              saw_terminal = true
+            end
+            ai += 1
+          end
+
+          match run_res
+          when .ok(_)
+          when .err(e)
+            if !saw_terminal
+              if ct.is_cancelled() or str.contains(e, "cancelled")
+                st_ref.broadcast(ProgressEvent.new("cancelled", 0, 0, 0.0, 0.0, "Flash cancelled by user", "", true, "Flash cancelled by user"))
+              else
+                st_ref.broadcast(ProgressEvent.new("error", 0, 0, 0.0, 0.0, "", "", true, e))
+              end
+            end
+          end
+
+          st_ref.mtx.lock()
+          st_ref.active = false
+          st_ref.cancel_tok = nil
+          st_ref.mtx.unlock()
+        end)
+
+        fs = Array[JsonField].new()
+        fs.push(JsonField.new("status", json.j_str("started")))
+        return self.make_json_resp(202, "Accepted", json.j_obj(fs))
+      when .err(_)
+        return self.make_json_err(400, "Bad Request", "invalid flash specification")
+      end
+    end
+
+    if req.path == "/api/cancel"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      @mtx.lock()
+      ct = @cancel_tok
+      if ct != nil
+        ct.cancel()
+      end
+      @mtx.unlock()
+      fs = Array[JsonField].new()
+      fs.push(JsonField.new("status", json.j_str("cancelling")))
+      return self.make_json_resp(200, "OK", json.j_obj(fs))
+    end
+
+    if req.path == "/api/quit"
+      if !self.check_auth(req)
+        return self.make_json_err(401, "Unauthorized", "missing or invalid session token")
+      end
+      self.trigger_shutdown()
+      fs = Array[JsonField].new()
+      fs.push(JsonField.new("status", json.j_str("bye")))
+      return self.make_json_resp(200, "OK", json.j_obj(fs))
+    end
+
+    r = http.not_found("404 page not found\n")
+    self.apply_security_headers(r)
+    r
+  end
+
+  def handle_conn(conn: HttpConn) -> Void
+    defer conn.close()
+    req_res = conn.read_request()
+    match req_res
+    when .ok(req)
+      # Special streaming SSE route on its own thread.
+      if req.path == "/api/events"
+        req_host = req.header("Host")
+        if req_host == nil or req_host != @host
+          _ = conn.write_response(HttpResponse.new(403, "Forbidden", "text/plain; charset=utf-8", "invalid host\n"))
+          return
+        end
+        tok = req.query_param("token")
+        if tok == nil or tok != @token
+          r = HttpResponse.new(401, "Unauthorized", "text/plain; charset=utf-8", "unauthorized\n")
+          self.apply_security_headers(r)
+          _ = conn.write_response(r)
+          return
+        end
+        extra = StrMap.new()
+        extra.set("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:")
+        extra.set("X-Content-Type-Options", "nosniff")
+        s_res = conn.start_sse(extra)
+        match s_res
+        when .ok(_)
+        when .err(_)
+          return
+        end
+        sub = EventSub.new(64)
+        self.add_sub(sub)
+        defer self.remove_sub(sub)
+        while !self.is_stopping()
+          ev = sub.pop_blocking()
+          if ev == nil
+            break
+          end
+          wr = conn.send_sse_event(job.progress_event_to_json_str(ev))
+          match wr
+          when .ok(_)
+          when .err(_)
+            break
+          end
+        end
+        return
+      end
+
+      resp = self.handle_request(req)
+      _ = conn.write_response(resp)
+    when .err(_)
+    end
+  end
+
+  def serve_loop() -> Void
+    sv = @srv
+    if sv == nil
+      return
+    end
+    st_ref = self
+    while !self.is_stopping()
+      acc = sv.accept_conn()
+      match acc
+      when .ok(conn)
+        if self.is_stopping()
+          conn.close()
+          break
+        end
+        _ = thread.spawn(fn() -> Void do
+          st_ref.handle_conn(conn)
+        end)
+      when .err(_)
+        if self.is_stopping()
+          break
+        end
+        time.sleep_ms(10)
+      end
+    end
+  end
+end
+
+def start_desktop_server(opts: RunOptions) -> Result[ServerState, String]
+  token = rand.hex_token(24)?
+  raw_html = Embed.str("../../assets/index.html")
+  rendered = replace_all_str(raw_html, "{{TOKEN}}", token)
+  rendered = replace_all_str(rendered, "{{VERSION}}", ver.version_string())
+
+  srv = http.http_listen("127.0.0.1", opts.port)?
+  actual_port = srv.local_port()
+  host = "127.0.0.1:#{actual_port}"
+  Result[ServerState, String].ok(ServerState.new(token, host, actual_port, opts.icon_svg, rendered, srv))
+end
+
+def run_desktop(opts: RunOptions) -> Result[Bool, String]
+  st = start_desktop_server(opts)?
+  url = "http://#{st.host}/"
+  puts("Cinderboot v#{ver.version_string()} UI running at #{url}")
+  process.flush_stdout()
+  if !opts.no_open
+    platform.open_app_window(url)
+  end
+  process.watch_interrupt()
+  sig_thr = thread.spawn(fn() -> Void do
+    while !st.is_stopping()
+      if process.interrupted()
+        st.trigger_shutdown()
+        return
+      end
+      time.sleep_ms(50)
+    end
+  end)
+  st.serve_loop()
+  _ = sig_thr.join()
+  Result[Bool, String].ok(true)
+end

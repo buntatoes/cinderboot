@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit tests for storage drive validation, protected mount checks, and byte formatting.
+
+import "std/test" as test
+import "std/result"
+import "std/str" as str
+import "src/device/types" as dtype
+import "src/device/device" as device
+
+def make_usb_drive() -> Drive
+  Drive.new(
+    "sdb",
+    "/dev/sdb",
+    "Ultra Fit",
+    "SanDisk",
+    "",
+    34359738368,
+    512,
+    "USB",
+    true,
+    true,
+    false,
+    Array[String].new(),
+    Array[String].new(),
+    0
+  )
+end
+
+def test_validate_target_safety() -> Void
+  usb = make_usb_drive()
+  match dtype.validate_target(usb, false)
+  when .ok(_)
+    test.assert(true, "valid removable USB passes")
+  when .err(e)
+    test.fail("valid removable USB rejected: #{e}")
+  end
+
+  # Internal NVMe must always be rejected.
+  nvme = make_usb_drive()
+  nvme.device_path = "/dev/nvme0n1"
+  nvme.bus_type = "NVMe"
+  nvme.is_usb = false
+  nvme.removable = false
+  match dtype.validate_target(nvme, true)
+  when .ok(_)
+    test.fail("internal NVMe should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "non-removable or non-USB"), "NVMe error message")
+  end
+
+  # OS root mount must always be rejected even on USB.
+  usb_root = make_usb_drive()
+  usb_root.mount_points.push("/")
+  match dtype.validate_target(usb_root, true)
+  when .ok(_)
+    test.fail("USB root mount should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "system or OS-mounted"), "root mount error message")
+  end
+
+  # Windows C: must always be rejected.
+  win_sys = make_usb_drive()
+  win_sys.device_path = "\\\\.\\PhysicalDrive0"
+  win_sys.mount_points.push("C:")
+  match dtype.validate_target(win_sys, true)
+  when .ok(_)
+    test.fail("Windows C: should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "system or OS-mounted"), "Windows C: error message")
+  end
+
+  # Fixed USB HDD rejected by default, allowed with override.
+  fixed_usb = make_usb_drive()
+  fixed_usb.removable = false
+  match dtype.validate_target(fixed_usb, false)
+  when .ok(_)
+    test.fail("fixed USB should be rejected without override")
+  when .err(e)
+    test.assert(str.contains(e, "fixed USB disk"), "fixed USB rejected by default")
+  end
+  match dtype.validate_target(fixed_usb, true)
+  when .ok(_)
+    test.assert(true, "fixed USB allowed with override")
+  when .err(e)
+    test.fail("fixed USB should pass with override: #{e}")
+  end
+end
+
+def test_format_bytes_and_display_label() -> Void
+  test.assert_eq_str(dtype.format_bytes(512), "512 B", "512 B")
+  test.assert_eq_str(dtype.format_bytes(2048), "2.0 KiB", "2.0 KiB")
+  test.assert_eq_str(dtype.format_bytes(10485760), "10.0 MiB", "10.0 MiB")
+  test.assert_eq_str(dtype.format_bytes(34359738368), "32.00 GiB", "32.00 GiB")
+
+  usb = make_usb_drive()
+  test.assert_eq_str(usb.display_label(), "SanDisk Ultra Fit (32.00 GiB) [/dev/sdb]", "display_label format")
+  test.assert_eq_bool(device.is_windows(), false, "Linux host detected")
+end

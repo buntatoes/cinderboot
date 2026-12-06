@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit tests for GPT writer/wiper/relocator/parser, FAT32 writer, and FAT12/16/32 reader.
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/result"
+import "std/binary" as binary
+import "std/str" as str
+import "src/io/block" as block
+import "src/hash/crc32" as crc32
+import "src/hash/sha256" as sha256
+import "src/fs/gpt" as gpt
+import "src/fs/fat32" as fat32
+import "src/fs/fatread" as fatread
+
+def repeat_bytes(s: String, count: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < count
+    j: Usize = 0
+    while j < s.len
+      out.push(s[j])
+      j += 1
+    end
+    i += 1
+  end
+  out
+end
+
+def test_gpt_and_fat32_format_write_read() -> Void
+  disk_size: U64 = 67108864
+  img_path = "#{fs.temp_dir()}/cinderboot_h_virtual_usb.img"
+  f_res = fs.open_create(img_path)
+  match f_res
+  when .ok(f)
+    defer fs.remove(img_path)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    # 1. Write single-partition GPT.
+    reg_res = gpt.write_single_partition_gpt(dev, disk_size, 512, gpt.gpt_type_basic_data(), "CINDERBOOT")
+    match reg_res
+    when .ok(reg)
+      test.assert_eq_i64(reg.offset.to_i64, 1024 * 1024, "GPT partition 1 MiB aligned")
+
+      hdr = StaticArray[U8, 512].zero()
+      _ = dev.read_exact_at(hdr.as_slice, 512)
+      test.assert_eq_str(hdr.as_slice.slice(0, 8).to_string, "EFI PART", "primary GPT signature")
+      got_crc = binary.get_u32_le(hdr.as_slice, 16)
+      hdr_copy = StaticArray[U8, 92].zero()
+      ci: Usize = 0
+      while ci < 92
+        hdr_copy[ci] = hdr[ci]
+        ci += 1
+      end
+      binary.put_u32_le(hdr_copy.as_slice, 16, 0)
+      test.assert_eq_i64(got_crc.to_i64, crc32.checksum(hdr_copy.as_slice).to_i64, "primary GPT header CRC32")
+
+      bak = StaticArray[U8, 512].zero()
+      _ = dev.read_exact_at(bak.as_slice, (disk_size - 512).to_i64)
+      test.assert_eq_str(bak.as_slice.slice(0, 8).to_string, "EFI PART", "backup GPT signature")
+
+      # Parse GPT back and verify name.
+      pr = gpt.parse_gpt_partitions(dev, disk_size.to_i64, 512)
+      match pr
+      when .ok(parts)
+        test.assert_eq_i64(parts.len.to_i64, 1, "parsed 1 GPT partition")
+        test.assert_eq_str(parts[0].name, "CINDERBOOT", "parsed GPT partition name")
+      when .err(e)
+        test.fail("parse_gpt_partitions failed: #{e}")
+      end
+
+      # 2. Format FAT32 and write nested LFN + multi-cluster files.
+      fw_res = fat32.format_fat32(dev, reg.offset.to_i64, reg.size, 512, "WIN11_USB")
+      match fw_res
+      when .ok(fw)
+        xml_str = "<unattend>Cinderboot AutoUnattend Test</unattend>"
+        efi_bytes = repeat_bytes("MZ-EFI-BOOTLOADER-PAYLOAD", 256)
+        long_bytes = repeat_bytes("SPLIT-WIM-CHUNK-DATA", 1024)
+
+        _ = fw.write_bytes("autounattend.xml", xml_str.slice(0, xml_str.len))
+        _ = fw.write_bytes("efi/boot/bootx64.efi", efi_bytes.as_slice)
+        _ = fw.write_bytes("sources/install_long_filename_test_archive.swm", long_bytes.as_slice)
+        c_res = fw.close()
+        match c_res
+        when .ok(_)
+        when .err(e)
+          test.fail("FAT32 close failed: #{e}")
+        end
+
+        boot = StaticArray[U8, 512].zero()
+        _ = dev.read_exact_at(boot.as_slice, reg.offset.to_i64)
+        test.assert_eq_str(boot.as_slice.slice(82, 90).to_string, "FAT32   ", "FAT32 boot sector fstype")
+        test.assert_eq_str(boot.as_slice.slice(71, 82).to_string, "WIN11_USB  ", "FAT32 volume label")
+
+        fsinfo = StaticArray[U8, 512].zero()
+        _ = dev.read_exact_at(fsinfo.as_slice, reg.offset.to_i64 + 512)
+        test.assert_eq_i64(binary.get_u32_le(fsinfo.as_slice, 0).to_i64, 0x41615252, "FSInfo lead sig")
+        test.assert_eq_i64(binary.get_u32_le(fsinfo.as_slice, 484).to_i64, 0x61417272, "FSInfo struct sig")
+
+        # 3. Read back all files with FatReader and verify exact SHA-256 parity.
+        part_dev = dev.section(reg.offset.to_i64, reg.size.to_i64)
+        fr_res = fatread.open_fat_reader(part_dev, reg.size.to_i64)
+        match fr_res
+        when .ok(fr)
+          defer fr.close()
+          files_res = fr.read_all_files(1048576)
+          match files_res
+          when .ok(files)
+            test.assert_eq_i64(files.len.to_i64, 3, "FAT32 read back 3 files")
+            found_long = false
+            fi: Usize = 0
+            while fi < files.len
+              fl = files[fi]
+              if fl.path == "sources/install_long_filename_test_archive.swm"
+                found_long = true
+                test.assert_eq_str(sha256.sum_hex(fl.data.as_slice), sha256.sum_hex(long_bytes.as_slice), "LFN file payload matches")
+              end
+              fi += 1
+            end
+            test.assert(found_long, "found LFN file on FAT32")
+          when .err(e)
+            test.fail("read_all_files failed: #{e}")
+          end
+        when .err(e)
+          test.fail("open_fat_reader failed: #{e}")
+        end
+      when .err(e)
+        test.fail("format_fat32 failed: #{e}")
+      end
+    when .err(e)
+      test.fail("write_single_partition_gpt failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create failed: #{e}")
+  end
+end
+
+def test_wipe_and_relocate_ubuntu_gpt() -> Void
+  sec: U64 = 512
+  iso_size: U64 = 8388608
+  disk_size: U64 = 67108864
+  num_entries: U32 = 248
+  entry_size: U32 = 128
+
+  img_path = "#{fs.temp_dir()}/cinderboot_h_ubuntu_gpt.img"
+  f_res = fs.open_create(img_path)
+  match f_res
+  when .ok(f)
+    defer fs.remove(img_path)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    _ = gpt.write_single_partition_gpt(dev, disk_size, 512, gpt.gpt_type_basic_data(), "OLD_DISK")
+    _ = gpt.wipe_partition_tables(dev, disk_size, 512)
+    tail_before = StaticArray[U8, 512].zero()
+    _ = dev.read_exact_at(tail_before.as_slice, (disk_size - sec).to_i64)
+    test.assert(tail_before.as_slice.slice(0, 8).to_string != "EFI PART", "wipe cleared stale tail backup GPT")
+
+    # Build synthetic Ubuntu xorriso-style 8 MiB hybrid GPT (248 entries = 62 sectors).
+    iso_sectors = iso_size / sec
+    entries_len = num_entries.to_usize * entry_size.to_usize
+    entries_bytes = Heap.alloc_slice[U8](entries_len)
+    defer Heap.free_slice(entries_bytes)
+    entries_sectors = entries_len.to_u64 / sec
+    old_alt_lba = iso_sectors - 1
+    old_bak_entries_lba = old_alt_lba - entries_sectors
+    old_last_usable = old_bak_entries_lba - 1
+
+    bd = gpt.gpt_type_basic_data()
+    ef = gpt.gpt_type_efi()
+    k: Usize = 0
+    while k < 16
+      entries_bytes[k] = bd[k]
+      entries_bytes[entry_size.to_usize + k] = ef[k]
+      k += 1
+    end
+    entries_bytes[16] = 0x11
+    binary.put_u64_le(entries_bytes, 32, 64)
+    binary.put_u64_le(entries_bytes, 40, 14000)
+    entries_bytes[entry_size.to_usize + 16] = 0x22
+    binary.put_u64_le(entries_bytes, entry_size.to_usize + 32, 14001)
+    binary.put_u64_le(entries_bytes, entry_size.to_usize + 40, 16000)
+
+    entries_crc = crc32.checksum(entries_bytes)
+    dg = gpt.new_random_guid()
+
+    mbr = StaticArray[U8, 512].zero()
+    mbr[446 + 4] = 0xEE
+    binary.put_u32_le(mbr.as_slice, 454, 1)
+    binary.put_u32_le(mbr.as_slice, 458, (iso_sectors - 1).to_u32)
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+
+    pri = gpt.build_gpt_header_sector(512, 1, old_alt_lba, 64, old_last_usable, dg, 2, num_entries, entry_size, entries_crc)
+    defer Heap.free_slice(pri)
+    bak = gpt.build_gpt_header_sector(512, old_alt_lba, 1, 64, old_last_usable, dg, old_bak_entries_lba, num_entries, entry_size, entries_crc)
+    defer Heap.free_slice(bak)
+
+    _ = dev.write_all_at(mbr.as_slice, 0)
+    _ = dev.write_all_at(pri, sec.to_i64)
+    _ = dev.write_all_at(entries_bytes, (2 * sec).to_i64)
+    _ = dev.write_all_at(entries_bytes, (old_bak_entries_lba * sec).to_i64)
+    _ = dev.write_all_at(bak, (old_alt_lba * sec).to_i64)
+
+    rel_res = gpt.relocate_backup_gpt(dev, disk_size, 512)
+    match rel_res
+    when .ok(did)
+      test.assert_eq_bool(did, true, "relocate_backup_gpt relocated Ubuntu GPT")
+    when .err(e)
+      test.fail("relocate_backup_gpt failed: #{e}")
+    end
+
+    disk_sectors = disk_size / sec
+    want_alt = disk_sectors - 1
+    want_bak_entries = want_alt - entries_sectors
+    want_last_usable = want_bak_entries - 1
+
+    got_mbr = StaticArray[U8, 512].zero()
+    _ = dev.read_exact_at(got_mbr.as_slice, 0)
+    test.assert_eq_i64(binary.get_u32_le(got_mbr.as_slice, 458).to_i64, (disk_sectors - 1).to_i64, "PMBR updated")
+
+    got_pri = StaticArray[U8, 512].zero()
+    _ = dev.read_exact_at(got_pri.as_slice, sec.to_i64)
+    test.assert_eq_i64(binary.get_u64_le(got_pri.as_slice, 32).to_i64, want_alt.to_i64, "Primary AlternateLBA updated")
+    test.assert_eq_i64(binary.get_u64_le(got_pri.as_slice, 48).to_i64, want_last_usable.to_i64, "Primary LastUsableLBA updated")
+
+    got_bak = StaticArray[U8, 512].zero()
+    _ = dev.read_exact_at(got_bak.as_slice, (want_alt * sec).to_i64)
+    test.assert_eq_str(got_bak.as_slice.slice(0, 8).to_string, "EFI PART", "relocated backup signature")
+    test.assert_eq_i64(binary.get_u64_le(got_bak.as_slice, 72).to_i64, want_bak_entries.to_i64, "Backup PartitionEntryLBA")
+
+    old_sec = StaticArray[U8, 512].zero()
+    _ = dev.read_exact_at(old_sec.as_slice, (old_alt_lba * sec).to_i64)
+    test.assert(old_sec.as_slice.slice(0, 8).to_string != "EFI PART", "old mid-disk backup header cleared")
+
+    # Second run must be a no-op.
+    rel2 = gpt.relocate_backup_gpt(dev, disk_size, 512)
+    match rel2
+    when .ok(did2)
+      test.assert_eq_bool(did2, false, "second relocate_backup_gpt is a no-op")
+    when .err(e)
+      test.fail("second relocate_backup_gpt failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create failed: #{e}")
+  end
+end
+
+def test_fat32_case_insensitive_dirs_and_lfn_nul() -> Void
+  disk_size: U64 = 67108864
+  img_path = "#{fs.temp_dir()}/cinderboot_h_fat32_ci.img"
+  f_res = fs.open_create(img_path)
+  match f_res
+  when .ok(f)
+    defer fs.remove(img_path)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    match gpt.write_single_partition_gpt(dev, disk_size, 512, gpt.gpt_type_efi(), "ESP")
+    when .ok(reg)
+      match fat32.format_fat32(dev, reg.offset.to_i64, reg.size, 512, "ESP")
+      when .ok(fw)
+        b1 = "boot-binary"
+        b2 = "set timeout=5\n"
+        _ = fw.write_bytes("EFI/BOOT/BOOTX64.EFI", b1.slice(0, b1.len))
+        _ = fw.write_bytes("efi/boot/grub.cfg", b2.slice(0, b2.len))
+        _ = fw.close()
+
+        part_dev = dev.section(reg.offset.to_i64, reg.size.to_i64)
+        match fatread.open_fat_reader(part_dev, reg.size.to_i64)
+        when .ok(fr)
+          defer fr.close()
+          match fr.read_all_files(1048576)
+          when .ok(files)
+            test.assert_eq_i64(files.len.to_i64, 2, "2 files under unified EFI/BOOT dir")
+            test.assert(!str.contains(files[0].path, "~1"), "no ~1 duplicate dir on file 0")
+            test.assert(!str.contains(files[1].path, "~1"), "no ~1 duplicate dir on file 1")
+            test.assert(str.starts_with(files[0].path, "EFI/BOOT/"), "file 0 in EFI/BOOT/")
+            test.assert(str.starts_with(files[1].path, "EFI/BOOT/"), "file 1 in EFI/BOOT/")
+          when .err(e)
+            test.fail("read_all_files failed: #{e}")
+          end
+        when .err(e)
+          test.fail("open_fat_reader failed: #{e}")
+        end
+      when .err(e)
+        test.fail("format_fat32 failed: #{e}")
+      end
+    when .err(e)
+      test.fail("write_single_partition_gpt failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create failed: #{e}")
+  end
+
+  # Verify decode_lfn_chunk stops immediately on NUL across slot groups.
+  rec = StaticArray[U8, 32].zero()
+  binary.put_u16_le(rec.as_slice, 1, 97)
+  binary.put_u16_le(rec.as_slice, 3, 98)
+  binary.put_u16_le(rec.as_slice, 5, 0x0000)
+  binary.put_u16_le(rec.as_slice, 7, 0xFFFF)
+  binary.put_u16_le(rec.as_slice, 9, 0xFFFF)
+  binary.put_u16_le(rec.as_slice, 14, 90)
+  binary.put_u16_le(rec.as_slice, 28, 81)
+  test.assert_eq_str(fatread.decode_lfn_chunk(rec.as_slice), "ab", "decode_lfn_chunk stops at NUL")
+end

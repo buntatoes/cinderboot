@@ -1,0 +1,1367 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Linux distro family detection, boot config parsing (GRUB, systemd-boot, Limine, ISOLINUX),
+# and PARTUUID-pinned kernel command-line builders for multiboot USBs.
+
+import "std/str" as str
+import "std/map"
+import "std/io"
+import "src/image/imagefs" as imagefs
+import "src/image/efi" as efi
+
+@[nogc]
+def distro_pop_os() -> String
+  "pop-os"
+end
+
+@[nogc]
+def distro_ubuntu() -> String
+  "ubuntu"
+end
+
+@[nogc]
+def distro_fedora() -> String
+  "fedora"
+end
+
+@[nogc]
+def distro_void() -> String
+  "void"
+end
+
+@[nogc]
+def distro_omarchy() -> String
+  "omarchy"
+end
+
+@[nogc]
+def distro_arch() -> String
+  "arch"
+end
+
+@[nogc]
+def distro_manjaro() -> String
+  "manjaro"
+end
+
+@[nogc]
+def distro_debian() -> String
+  "debian"
+end
+
+@[nogc]
+def distro_opensuse() -> String
+  "opensuse"
+end
+
+@[nogc]
+def distro_nixos() -> String
+  "nixos"
+end
+
+@[nogc]
+def distro_alpine() -> String
+  "alpine"
+end
+
+@[nogc]
+def distro_steamos() -> String
+  "steamos"
+end
+
+@[nogc]
+def distro_generic() -> String
+  "generic"
+end
+
+class BootEntryParsed
+  kernel: String
+  initrds: Array[String]
+  args: String
+
+  def initialize(@kernel: String, @initrds: Array[String], @args: String)
+  end
+end
+
+class LoaderCandidate
+  name: String
+  text: String
+
+  def initialize(@name: String, @text: String)
+  end
+end
+
+class LimineEntry
+  title: String
+  protocol: String
+  kernel: String
+  initrds: Array[String]
+  args: Array[String]
+
+  def initialize(@title: String)
+    @protocol = ""
+    @kernel = ""
+    @initrds = Array[String].new()
+    @args = Array[String].new()
+  end
+end
+
+class CopyToRamResult
+  args: String
+  supported: Bool
+
+  def initialize(@args: String, @supported: Bool)
+  end
+end
+
+def str_less_lex(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def sort_strings(xs: Array[String]) -> Void
+  i: Usize = 1
+  while i < xs.len
+    cur = xs[i]
+    j = i
+    while j > 0 and str_less_lex(cur, xs[j - 1])
+      xs[j] = xs[j - 1]
+      j -= 1
+    end
+    xs[j] = cur
+    i += 1
+  end
+end
+
+def split_fields(s: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < s.len
+    while i < s.len and str.is_space(s[i])
+      i += 1
+    end
+    if i >= s.len
+      break
+    end
+    start = i
+    while i < s.len and !str.is_space(s[i])
+      i += 1
+    end
+    out.push(s.slice(start, i).to_string)
+  end
+  out
+end
+
+def path_dir_posix(p: String) -> String
+  if p.len == 0
+    return "."
+  end
+  last: I64 = -1
+  i: Usize = 0
+  while i < p.len
+    if p[i] == 47
+      last = i.to_i64
+    end
+    i += 1
+  end
+  if last < 0
+    return "."
+  end
+  if last == 0
+    return "/"
+  end
+  p.slice(0, last.to_usize).to_string
+end
+
+def path_base_posix(p: String) -> String
+  if p.len == 0
+    return ""
+  end
+  last: I64 = -1
+  i: Usize = 0
+  while i < p.len
+    if p[i] == 47 or p[i] == 92
+      last = i.to_i64
+    end
+    i += 1
+  end
+  if last < 0
+    return p
+  end
+  p.slice(last.to_usize + 1, p.len).to_string
+end
+
+def trim_leading_slash(s: String) -> String
+  i: Usize = 0
+  while i < s.len and s[i] == 47
+    i += 1
+  end
+  s.slice(i, s.len).to_string
+end
+
+def replace_backslash(s: String) -> String
+  out = ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 92
+      out.write_byte(47)
+    else
+      out.write_byte(s[i])
+    end
+    i += 1
+  end
+  out.to_string()
+end
+
+def normalize_boot_path(p: String) -> String
+  t = str.trim(replace_backslash(p))
+  if t.len == 0
+    return ""
+  end
+  if t[0] != 47
+    return "/#{t}"
+  end
+  t
+end
+
+def normalize_limine_path(val: String) -> String
+  s = val
+  idx_scheme = str.index_of(s, "://")
+  if idx_scheme != nil
+    s = s.slice(idx_scheme + 3, s.len).to_string
+  else
+    idx_paren = str.index_of(s, "):")
+    if idx_paren != nil
+      s = s.slice(idx_paren + 2, s.len).to_string
+    end
+  end
+  normalize_boot_path(s)
+end
+
+def clean_grub_vars(args: String) -> String
+  toks = split_fields(args)
+  kept = Array[String].new()
+  i: Usize = 0
+  while i < toks.len
+    if !str.contains(toks[i], "$")
+      kept.push(toks[i])
+    end
+    i += 1
+  end
+  str.join(kept, " ")
+end
+
+def has_arg_prefix(args: String, prefix: String) -> Bool
+  toks = split_fields(args)
+  i: Usize = 0
+  while i < toks.len
+    if str.starts_with(toks[i], prefix)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def strip_arg_prefix(args: String, prefix: String) -> String
+  toks = split_fields(args)
+  out = Array[String].new()
+  i: Usize = 0
+  while i < toks.len
+    if !str.starts_with(toks[i], prefix)
+      out.push(toks[i])
+    end
+    i += 1
+  end
+  str.join(out, " ")
+end
+
+def has_exact_token(args: String, target: String) -> Bool
+  toks = split_fields(args)
+  i: Usize = 0
+  while i < toks.len
+    if toks[i] == target
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def strip_exact_token(args: String, target: String) -> String
+  toks = split_fields(args)
+  out = Array[String].new()
+  i: Usize = 0
+  while i < toks.len
+    if toks[i] != target
+      out.push(toks[i])
+    end
+    i += 1
+  end
+  str.join(out, " ")
+end
+
+def replace_or_add_root_live(args: String, replacement: String) -> String
+  toks = split_fields(args)
+  out = Array[String].new()
+  replaced = false
+  i: Usize = 0
+  while i < toks.len
+    if str.starts_with(toks[i], "root=live:")
+      out.push(replacement)
+      replaced = true
+    else
+      out.push(toks[i])
+    end
+    i += 1
+  end
+  if !replaced
+    prefixed = Array[String].new()
+    prefixed.push(replacement)
+    j: Usize = 0
+    while j < out.len
+      prefixed.push(out[j])
+      j += 1
+    end
+    return str.join(prefixed, " ")
+  end
+  str.join(out, " ")
+end
+
+def insert_before_dash_dash(args: String, extra: String) -> String
+  toks = split_fields(args)
+  i: Usize = 0
+  while i < toks.len
+    if toks[i] == "---" or toks[i] == "--"
+      res = Array[String].new()
+      k: Usize = 0
+      while k < i
+        res.push(toks[k])
+        k += 1
+      end
+      res.push(extra)
+      while k < toks.len
+        res.push(toks[k])
+        k += 1
+      end
+      return str.join(res, " ")
+    end
+    i += 1
+  end
+  str.trim("#{args} #{extra}")
+end
+
+def clean_distro_display_name(label: String, file_name: String) -> String
+  tl = str.trim(label)
+  if tl.len > 0
+    return tl
+  end
+  base = path_base_posix(file_name)
+  last_dot: I64 = -1
+  i: Usize = 0
+  while i < base.len
+    if base[i] == 46
+      last_dot = i.to_i64
+    end
+    i += 1
+  end
+  if last_dot > 0
+    return base.slice(0, last_dot.to_usize).to_string
+  end
+  base
+end
+
+def loader_entry_priority(name: String) -> I32
+  nl = str.to_lower(name)
+  if str.contains(nl, "memtest") or str.contains(nl, "uefi") or str.contains(nl, "firmware")
+    return 3
+  end
+  if str.contains(nl, "recovery") or str.contains(nl, "fallback") or str.contains(nl, "safe") or str.contains(nl, "nomodeset")
+    return 2
+  end
+  if str.contains(nl, "pop") or str.contains(nl, "live") or str.contains(nl, "current")
+    return 0
+  end
+  1
+end
+
+def is_metadata_sidecar(base: String) -> Bool
+  str.ends_with(base, ".sig") or str.ends_with(base, ".asc") or str.ends_with(base, ".gpg") or str.ends_with(base, ".sha256") or str.ends_with(base, ".sha512") or str.ends_with(base, ".md5") or str.ends_with(base, ".manifest") or str.ends_with(base, ".size") or str.ends_with(base, ".txt")
+end
+
+def detect_distro_badge(family: String, lbl_upper: String) -> String
+  if str.contains(lbl_upper, "OMARCHY")
+    return "OMARCHY"
+  elsif str.contains(lbl_upper, "CACHY")
+    return "CACHYOS"
+  elsif str.contains(lbl_upper, "ENDEAVOUR")
+    return "ENDEAVOUROS"
+  elsif str.contains(lbl_upper, "GARUDA")
+    return "GARUDA"
+  elsif str.contains(lbl_upper, "BAZZITE")
+    return "BAZZITE"
+  elsif str.contains(lbl_upper, "NOBARA")
+    return "NOBARA"
+  elsif str.contains(lbl_upper, "LINUX MINT") or str.contains(lbl_upper, "LINUXMINT")
+    return "MINT"
+  elsif str.contains(lbl_upper, "ZORIN")
+    return "ZORIN"
+  elsif str.contains(lbl_upper, "ELEMENTARY")
+    return "ELEMENTARY"
+  elsif str.contains(lbl_upper, "KALI")
+    return "KALI"
+  elsif str.contains(lbl_upper, "TAILS")
+    return "TAILS"
+  elsif str.contains(lbl_upper, "PARROT")
+    return "PARROT"
+  elsif str.contains(lbl_upper, "ROCKY")
+    return "ROCKY"
+  elsif str.contains(lbl_upper, "ALMA")
+    return "ALMALINUX"
+  elsif str.contains(lbl_upper, "STEAMOS")
+    return "STEAMOS"
+  elsif family.len > 0 and family != distro_generic()
+    return str.to_upper(family)
+  end
+  ""
+end
+
+def parse_first_grub_entry(cfg: String) -> BootEntryParsed
+  kernel = ""
+  initrds = Array[String].new()
+  args = ""
+  if cfg.len == 0
+    return BootEntryParsed.new(kernel, initrds, args)
+  end
+  lines = str.split(cfg, '\n')
+  in_entry = false
+  i: Usize = 0
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len == 0 or line[0] == 35
+      i += 1
+      next
+    end
+    if str.starts_with(line, "menuentry ")
+      if kernel.len > 0
+        break
+      end
+      in_entry = true
+      i += 1
+      next
+    end
+    if !in_entry
+      i += 1
+      next
+    end
+    if line == "}" and kernel.len > 0
+      break
+    end
+    fields = split_fields(line)
+    if fields.len < 2
+      i += 1
+      next
+    end
+    cmd = fields[0]
+    if (cmd == "linux" or cmd == "linuxefi") and kernel.len == 0
+      k = fields[1]
+      if !str.starts_with(k, "$")
+        kernel = normalize_boot_path(k)
+        if fields.len > 2
+          rest = Array[String].new()
+          ri: Usize = 2
+          while ri < fields.len
+            rest.push(fields[ri])
+            ri += 1
+          end
+          args = clean_grub_vars(str.join(rest, " "))
+        end
+      end
+    elsif cmd == "initrd" or cmd == "initrdefi"
+      fi: Usize = 1
+      while fi < fields.len
+        if !str.starts_with(fields[fi], "$")
+          initrds.push(normalize_boot_path(fields[fi]))
+        end
+        fi += 1
+      end
+    end
+    i += 1
+  end
+  BootEntryParsed.new(kernel, initrds, args)
+end
+
+def parse_systemd_boot_entry(cfg: String) -> BootEntryParsed
+  kernel = ""
+  initrds = Array[String].new()
+  opt_parts = Array[String].new()
+  lines = str.split(cfg, '\n')
+  i: Usize = 0
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len == 0 or line[0] == 35
+      i += 1
+      next
+    end
+    fields = split_fields(line)
+    if fields.len < 2
+      i += 1
+      next
+    end
+    cmd = str.to_lower(fields[0])
+    if cmd == "linux"
+      kernel = normalize_boot_path(fields[1])
+    elsif cmd == "initrd"
+      initrds.push(normalize_boot_path(fields[1]))
+    elsif cmd == "options"
+      rest = Array[String].new()
+      ri: Usize = 1
+      while ri < fields.len
+        rest.push(fields[ri])
+        ri += 1
+      end
+      opt_parts.push(str.join(rest, " "))
+    end
+    i += 1
+  end
+  BootEntryParsed.new(kernel, initrds, str.join(opt_parts, " "))
+end
+
+def trim_limine_title(line: String) -> String
+  i: Usize = 0
+  while i < line.len
+    c = line[i]
+    if c == 47 or c == 58 or c == 43 or c == 32
+      i += 1
+    else
+      break
+    end
+  end
+  line.slice(i, line.len).to_string
+end
+
+def parse_limine_entry(cfg: String) -> BootEntryParsed
+  empty = BootEntryParsed.new("", Array[String].new(), "")
+  if cfg.len == 0
+    return empty
+  end
+  entries = Array[LimineEntry].new()
+  cur: LimineEntry? = nil
+
+  lines = str.split(cfg, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = str.trim(lines[li])
+    if line.len == 0 or line[0] == 35
+      li += 1
+      next
+    end
+    if line[0] == 47 or line[0] == 58
+      c0 = cur
+      if c0 != nil and c0.kernel.len > 0
+        proto = str.to_lower(str.trim(c0.protocol))
+        if proto.len == 0 or proto == "linux"
+          entries.push(c0)
+        end
+      end
+      cur = LimineEntry.new(trim_limine_title(line))
+      li += 1
+      next
+    end
+    c = cur
+    if c == nil
+      li += 1
+      next
+    end
+    colon = str.index_of(line, ":")
+    if colon == nil or colon == 0
+      li += 1
+      next
+    end
+    key = str.to_lower(str.trim(line.slice(0, colon).to_string))
+    val = str.trim(line.slice(colon + 1, line.len).to_string)
+    if val.len == 0
+      li += 1
+      next
+    end
+    if key == "protocol"
+      c.protocol = val
+    elsif key == "kernel_path" or key == "path"
+      if c.kernel.len == 0
+        c.kernel = normalize_limine_path(val)
+      end
+    elsif key == "module_path"
+      mp = normalize_limine_path(val)
+      if mp.len > 0
+        c.initrds.push(mp)
+      end
+    elsif key == "kernel_cmdline" or key == "cmdline"
+      c.args.push(val)
+    end
+    li += 1
+  end
+
+  c_last = cur
+  if c_last != nil and c_last.kernel.len > 0
+    proto = str.to_lower(str.trim(c_last.protocol))
+    if proto.len == 0 or proto == "linux"
+      entries.push(c_last)
+    end
+  end
+
+  if entries.len == 0
+    return empty
+  end
+
+  # Stable insertion sort by loader_entry_priority.
+  si: Usize = 1
+  while si < entries.len
+    item = entries[si]
+    p_item = loader_entry_priority(item.title)
+    sj = si
+    while sj > 0 and p_item < loader_entry_priority(entries[sj - 1].title)
+      entries[sj] = entries[sj - 1]
+      sj -= 1
+    end
+    entries[sj] = item
+    si += 1
+  end
+
+  best = entries[0]
+  BootEntryParsed.new(best.kernel, best.initrds, str.trim(str.join(best.args, " ")))
+end
+
+def parse_isolinux_config(
+  iso_fs: ImageFs,
+  files_lower: StrMap,
+  cfg_path: String,
+  visited: StrIntMap,
+  depth: I32
+) -> BootEntryParsed
+  empty = BootEntryParsed.new("", Array[String].new(), "")
+  if depth > 4
+    return empty
+  end
+  lp = str.to_lower(trim_leading_slash(cfg_path))
+  if visited.has(lp)
+    return empty
+  end
+  visited.set(lp, 1)
+
+  exact = files_lower.get(lp)
+  if exact == nil
+    return empty
+  end
+  cfg = iso_fs.read_file_text(trim_leading_slash(exact))
+  if cfg.len == 0
+    return empty
+  end
+
+  cfg_dir = path_dir_posix(lp)
+  includes = Array[String].new()
+  arg_tokens = Array[String].new()
+  kernel = ""
+  initrds = Array[String].new()
+
+  lines = str.split(cfg, '\n')
+  li: Usize = 0
+  while li < lines.len
+    line = str.trim(lines[li])
+    if line.len == 0 or line[0] == 35
+      li += 1
+      next
+    end
+    fields = split_fields(line)
+    if fields.len < 2
+      li += 1
+      next
+    end
+    cmd = str.to_lower(fields[0])
+    if cmd == "include"
+      inc = trim_leading_slash(replace_backslash(fields[1]))
+      if !str.contains(inc, "/") and cfg_dir != "." and cfg_dir.len > 0
+        inc = "#{cfg_dir}/#{inc}"
+      end
+      includes.push(inc)
+    elsif cmd == "label"
+      if kernel.len > 0
+        return BootEntryParsed.new(kernel, initrds, str.join(arg_tokens, " "))
+      end
+    elsif cmd == "kernel" or cmd == "linux"
+      cand = str.trim(fields[1])
+      cl = str.to_lower(cand)
+      if !str.ends_with(cl, ".c32") and !str.starts_with(cl, "localboot")
+        if kernel.len == 0
+          kernel = normalize_boot_path(cand)
+        end
+      end
+    elsif cmd == "initrd"
+      if kernel.len > 0
+        parts = str.split(fields[1], ',')
+        pi: Usize = 0
+        while pi < parts.len
+          np = normalize_boot_path(parts[pi])
+          if np.len > 0
+            initrds.push(np)
+          end
+          pi += 1
+        end
+      end
+    elsif cmd == "append"
+      if kernel.len > 0
+        ti: Usize = 1
+        while ti < fields.len
+          tok = fields[ti]
+          if str.starts_with(str.to_lower(tok), "initrd=")
+            val = tok.slice(7, tok.len).to_string
+            parts = str.split(val, ',')
+            pi: Usize = 0
+            while pi < parts.len
+              np = normalize_boot_path(parts[pi])
+              if np.len > 0
+                initrds.push(np)
+              end
+              pi += 1
+            end
+          elsif !str.contains(tok, "$")
+            arg_tokens.push(tok)
+          end
+          ti += 1
+        end
+      end
+    end
+    li += 1
+  end
+
+  if kernel.len > 0
+    return BootEntryParsed.new(kernel, initrds, str.join(arg_tokens, " "))
+  end
+  ii: Usize = 0
+  while ii < includes.len
+    sub = parse_isolinux_config(iso_fs, files_lower, includes[ii], visited, depth + 1)
+    if sub.kernel.len > 0
+      return sub
+    end
+    ii += 1
+  end
+  empty
+end
+
+class LinuxBootProfile
+  family: String
+  badge: String
+  display_name: String
+  kernel_path: String
+  initrd_paths: Array[String]
+  kernel_args: String
+  iso_grub_cfg: String
+  casper_dir: String
+  volume_label: String
+  fs_uuid: String
+
+  def initialize(@display_name: String, @volume_label: String, @fs_uuid: String)
+    @family = distro_generic()
+    @badge = ""
+    @kernel_path = ""
+    @initrd_paths = Array[String].new()
+    @kernel_args = ""
+    @iso_grub_cfg = ""
+    @casper_dir = ""
+  end
+
+  def badge_label() -> String
+    tb = str.trim(@badge)
+    if tb.len > 0
+      return tb
+    end
+    if @family.len > 0 and @family != distro_generic()
+      return str.to_upper(@family)
+    end
+    ""
+  end
+
+  def build_kernel_args(part_uuid: String) -> String
+    args = str.trim(@kernel_args)
+
+    if @family == distro_pop_os()
+      if args.len == 0
+        args = "boot=casper hostname=pop-os username=pop-os noprompt"
+        meta_lower = str.to_lower("#{@casper_dir} #{@display_name} #{@volume_label}")
+        if str.contains(meta_lower, "nvidia")
+          args = "#{args} modules_load=nvidia nvidia-drm.modeset=1"
+        end
+      end
+      if !str.contains(args, "boot=casper")
+        args = "boot=casper #{args}"
+      end
+      args = strip_arg_prefix(args, "live-media=")
+      args = strip_arg_prefix(args, "iso-scan/filename=")
+      if @casper_dir.len > 0 and @casper_dir != "/" and @casper_dir != "/casper" and !has_arg_prefix(args, "live-media-path=")
+        args = insert_before_dash_dash(args, "live-media-path=#{@casper_dir}")
+      end
+      return insert_before_dash_dash(args, "live-media=/dev/disk/by-partuuid/#{part_uuid}")
+    end
+
+    if @family == distro_ubuntu()
+      if args.len == 0
+        args = "boot=casper quiet splash"
+      end
+      if !str.contains(args, "boot=casper")
+        args = "boot=casper #{args}"
+      end
+      args = strip_arg_prefix(args, "live-media=")
+      args = strip_arg_prefix(args, "iso-scan/filename=")
+      if @casper_dir.len > 0 and @casper_dir != "/" and @casper_dir != "/casper" and !has_arg_prefix(args, "live-media-path=")
+        args = insert_before_dash_dash(args, "live-media-path=#{@casper_dir}")
+      end
+      return insert_before_dash_dash(args, "live-media=/dev/disk/by-partuuid/#{part_uuid}")
+    end
+
+    if @family == distro_fedora()
+      if args.len == 0
+        args = "rd.live.image quiet"
+      end
+      return replace_or_add_root_live(args, "root=live:PARTUUID=#{part_uuid}")
+    end
+
+    if @family == distro_void()
+      if args.len == 0
+        args = "ro init=/sbin/init rd.luks=0 rd.md=0 rd.dm=0 loglevel=4 gpt add_efi_memmap"
+      end
+      return replace_or_add_root_live(args, "root=live:PARTUUID=#{part_uuid}")
+    end
+
+    if @family == distro_omarchy() or @family == distro_arch() or @family == distro_steamos()
+      if args.len == 0
+        args = "archisobasedir=arch"
+      end
+      args = strip_arg_prefix(args, "archisolabel=")
+      args = strip_arg_prefix(args, "archisosearchuuid=")
+      args = strip_arg_prefix(args, "archisodevice=")
+      return str.trim("#{args} archisodevice=/dev/disk/by-partuuid/#{part_uuid}")
+    end
+
+    if @family == distro_manjaro()
+      if args.len == 0
+        args = "misobasedir=manjaro driver=free"
+      end
+      args = strip_arg_prefix(args, "misolabel=")
+      if @volume_label.len > 0
+        args = str.trim("#{args} misolabel=#{@volume_label}")
+      end
+      return args
+    end
+
+    if @family == distro_debian()
+      if args.len == 0
+        args = "boot=live components quiet splash"
+      end
+      if !str.contains(args, "boot=live")
+        args = "boot=live #{args}"
+      end
+      args = strip_arg_prefix(args, "live-media=")
+      return insert_before_dash_dash(args, "live-media=/dev/disk/by-partuuid/#{part_uuid}")
+    end
+
+    if @family == distro_opensuse()
+      if args.len == 0
+        args = "splash=silent quiet"
+      end
+      return replace_or_add_root_live(args, "root=live:PARTUUID=#{part_uuid}")
+    end
+
+    if @family == distro_nixos()
+      args = strip_arg_prefix(args, "root=LABEL=")
+      args = strip_arg_prefix(args, "root=UUID=")
+      args = strip_arg_prefix(args, "root=PARTUUID=")
+      args = strip_arg_prefix(args, "root=/dev/disk/by-label/")
+      args = strip_arg_prefix(args, "root=/dev/disk/by-partuuid/")
+      return str.trim("root=PARTUUID=#{part_uuid} #{args}")
+    end
+
+    if @family == distro_alpine()
+      if args.len == 0
+        args = "modules=loop,squashfs,sd-mod,usb-storage quiet"
+      end
+      return args
+    end
+
+    if str.contains(args, "root=live:CDLABEL=") or str.contains(args, "root=live:LABEL=")
+      return replace_or_add_root_live(args, "root=live:PARTUUID=#{part_uuid}")
+    end
+    args
+  end
+
+  def build_safe_graphics_args(part_uuid: String) -> String
+    args = self.build_kernel_args(part_uuid)
+    args = strip_exact_token(args, "quiet")
+    args = strip_exact_token(args, "splash")
+    args = strip_arg_prefix(args, "splash=")
+    if !has_exact_token(args, "nomodeset")
+      args = insert_before_dash_dash(args, "nomodeset")
+    end
+    str.trim(args)
+  end
+
+  def build_copy_to_ram_args(part_uuid: String) -> CopyToRamResult
+    base = self.build_kernel_args(part_uuid)
+    if @family == distro_omarchy() or @family == distro_arch() or @family == distro_manjaro() or @family == distro_steamos()
+      base = strip_arg_prefix(base, "copytoram=")
+      return CopyToRamResult.new(str.trim("#{base} copytoram=y"), true)
+    end
+    if @family == distro_pop_os() or @family == distro_ubuntu() or @family == distro_debian()
+      if !has_exact_token(base, "toram")
+        base = insert_before_dash_dash(base, "toram")
+      end
+      return CopyToRamResult.new(str.trim(base), true)
+    end
+    if @family == distro_fedora() or @family == distro_void() or @family == distro_opensuse()
+      if !has_exact_token(base, "rd.live.ram=1")
+        base = str.trim("#{base} rd.live.ram=1")
+      end
+      return CopyToRamResult.new(base, true)
+    end
+    if @family == distro_nixos()
+      if !has_exact_token(base, "copytoram")
+        base = str.trim("#{base} copytoram")
+      end
+      return CopyToRamResult.new(base, true)
+    end
+    CopyToRamResult.new("", false)
+  end
+end
+
+def find_first_matching(all_files: Array[String], files_lower: StrMap, prefixes: Array[String], needle: String) -> String
+  i: Usize = 0
+  while i < all_files.len
+    lp = all_files[i]
+    pi: Usize = 0
+    while pi < prefixes.len
+      if str.starts_with(lp, prefixes[pi]) and (needle.len == 0 or str.contains(lp, needle))
+        got = files_lower.get(lp)
+        if got != nil
+          return got
+        end
+      end
+      pi += 1
+    end
+    i += 1
+  end
+  ""
+end
+
+def find_first_one(all_files: Array[String], files_lower: StrMap, prefix: String, needle: String) -> String
+  ps = Array[String].new()
+  ps.push(prefix)
+  find_first_matching(all_files, files_lower, ps, needle)
+end
+
+def find_in_casper_dir(all_files: Array[String], files_lower: StrMap, needle: String) -> String
+  i: Usize = 0
+  while i < all_files.len
+    lp = all_files[i]
+    slash = str.index_of(lp, "/")
+    if slash != nil and slash > 0
+      top_dir = lp.slice(0, slash).to_string
+      if top_dir == "casper" or str.starts_with(top_dir, "casper_") or str.starts_with(top_dir, "casper-")
+        base = lp.slice(slash + 1, lp.len).to_string
+        if !str.contains(base, "/") and !is_metadata_sidecar(base)
+          if needle.len == 0 or str.contains(base, needle)
+            got = files_lower.get(lp)
+            if got != nil
+              return got
+            end
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  ""
+end
+
+def detect_linux_boot_with_efi(
+  iso_fs: ImageFs?,
+  efi_files: Array[EfiFileEntry],
+  file_name: String,
+  volume_label: String,
+  fs_uuid: String
+) -> LinuxBootProfile
+  prof = LinuxBootProfile.new(clean_distro_display_name(volume_label, file_name), volume_label, fs_uuid)
+  if iso_fs == nil
+    return prof
+  end
+
+  files_lower = StrMap.new()
+  all_files = Array[String].new()
+  ei: Usize = 0
+  while ei < iso_fs.entries.len
+    e = iso_fs.entries[ei]
+    if !e.is_dir
+      trimmed = trim_leading_slash(e.path)
+      lp = str.to_lower(trimmed)
+      if !files_lower.has(lp)
+        all_files.push(lp)
+      end
+      files_lower.set(lp, "/#{trimmed}")
+    end
+    ei += 1
+  end
+  sort_strings(all_files)
+
+  efi_lower = StrMap.new()
+  efi_keys = Array[String].new()
+  fi: Usize = 0
+  while fi < efi_files.len
+    ef = efi_files[fi]
+    lp = str.to_lower(trim_leading_slash(replace_backslash(ef.path)))
+    if !efi_lower.has(lp)
+      efi_keys.push(lp)
+    end
+    efi_lower.set(lp, ef.data.as_slice.to_string)
+    fi += 1
+  end
+  sort_strings(efi_keys)
+
+  # 1. Locate ISO's own grub.cfg.
+  grub_cands = Array[String].new()
+  grub_cands.push("boot/grub/grub.cfg")
+  grub_cands.push("boot/grub2/grub.cfg")
+  grub_cands.push("efi/boot/grub.cfg")
+  grub_cands.push("boot/grub/loopback.cfg")
+
+  ci: Usize = 0
+  while ci < grub_cands.len
+    cand = grub_cands[ci]
+    exact = files_lower.get(cand)
+    if exact != nil
+      if prof.iso_grub_cfg.len == 0
+        prof.iso_grub_cfg = exact
+      end
+      parsed = parse_first_grub_entry(iso_fs.read_file_text(trim_leading_slash(exact)))
+      if parsed.kernel.len > 0
+        prof.kernel_path = parsed.kernel
+        prof.initrd_paths = parsed.initrds
+        prof.kernel_args = parsed.args
+        break
+      end
+    end
+    ci += 1
+  end
+  if prof.kernel_path.len == 0
+    ci = 0
+    while ci < grub_cands.len
+      raw = efi_lower.get(grub_cands[ci])
+      if raw != nil
+        parsed = parse_first_grub_entry(raw)
+        if parsed.kernel.len > 0
+          prof.kernel_path = parsed.kernel
+          prof.initrd_paths = parsed.initrds
+          prof.kernel_args = parsed.args
+          break
+        end
+      end
+      ci += 1
+    end
+  end
+
+  # 2. Check systemd-boot loader entries in ISO9660 and appended FAT ESP.
+  if prof.kernel_path.len == 0
+    loaders = Array[LoaderCandidate].new()
+    ai: Usize = 0
+    while ai < all_files.len
+      lp = all_files[ai]
+      if str.starts_with(lp, "loader/entries/") and str.ends_with(lp, ".conf")
+        ex = files_lower.get(lp)
+        if ex != nil
+          loaders.push(LoaderCandidate.new(path_base_posix(lp), iso_fs.read_file_text(trim_leading_slash(ex))))
+        end
+      end
+      ai += 1
+    end
+    ai = 0
+    while ai < efi_keys.len
+      lp = efi_keys[ai]
+      if str.starts_with(lp, "loader/entries/") and str.ends_with(lp, ".conf")
+        txt = efi_lower.get(lp)
+        if txt != nil
+          loaders.push(LoaderCandidate.new(path_base_posix(lp), txt))
+        end
+      end
+      ai += 1
+    end
+    # Stable insertion sort by loader_entry_priority.
+    si: Usize = 1
+    while si < loaders.len
+      item = loaders[si]
+      pi_v = loader_entry_priority(item.name)
+      sj = si
+      while sj > 0 and pi_v < loader_entry_priority(loaders[sj - 1].name)
+        loaders[sj] = loaders[sj - 1]
+        sj -= 1
+      end
+      loaders[sj] = item
+      si += 1
+    end
+    li: Usize = 0
+    while li < loaders.len
+      parsed = parse_systemd_boot_entry(loaders[li].text)
+      if parsed.kernel.len > 0
+        prof.kernel_path = parsed.kernel
+        prof.initrd_paths = parsed.initrds
+        prof.kernel_args = parsed.args
+        break
+      end
+      li += 1
+    end
+  end
+
+  # 3. Check Limine boot configs.
+  if prof.kernel_path.len == 0
+    limine_cands = Array[String].new()
+    limine_cands.push("boot/limine/limine.conf")
+    limine_cands.push("boot/limine/limine.cfg")
+    limine_cands.push("limine.conf")
+    limine_cands.push("limine.cfg")
+    limine_cands.push("efi/boot/limine.conf")
+    limine_cands.push("efi/boot/limine.cfg")
+    ci = 0
+    while ci < limine_cands.len
+      exact = files_lower.get(limine_cands[ci])
+      if exact != nil
+        parsed = parse_limine_entry(iso_fs.read_file_text(trim_leading_slash(exact)))
+        if parsed.kernel.len > 0
+          prof.kernel_path = parsed.kernel
+          prof.initrd_paths = parsed.initrds
+          prof.kernel_args = parsed.args
+          break
+        end
+      end
+      ci += 1
+    end
+    if prof.kernel_path.len == 0
+      ci = 0
+      while ci < limine_cands.len
+        raw = efi_lower.get(limine_cands[ci])
+        if raw != nil
+          parsed = parse_limine_entry(raw)
+          if parsed.kernel.len > 0
+            prof.kernel_path = parsed.kernel
+            prof.initrd_paths = parsed.initrds
+            prof.kernel_args = parsed.args
+            break
+          end
+        end
+        ci += 1
+      end
+    end
+  end
+
+  # 4. Check ISOLINUX / SYSLINUX configs.
+  if prof.kernel_path.len == 0
+    iso_cands = Array[String].new()
+    iso_cands.push("isolinux/isolinux.cfg")
+    iso_cands.push("isolinux/live.cfg")
+    iso_cands.push("isolinux/txt.cfg")
+    iso_cands.push("syslinux/syslinux.cfg")
+    iso_cands.push("boot/syslinux/syslinux.cfg")
+    visited = StrIntMap.new()
+    ci = 0
+    while ci < iso_cands.len
+      parsed = parse_isolinux_config(iso_fs, files_lower, iso_cands[ci], visited, 0)
+      if parsed.kernel.len > 0
+        prof.kernel_path = parsed.kernel
+        prof.initrd_paths = parsed.initrds
+        prof.kernel_args = parsed.args
+        break
+      end
+      ci += 1
+    end
+  end
+
+  # Validate parsed kernel & initrd paths against the ISO9660 filesystem.
+  if prof.kernel_path.len > 0
+    norm_k = str.to_lower(trim_leading_slash(replace_backslash(str.trim(prof.kernel_path))))
+    exact_k = files_lower.get(norm_k)
+    if exact_k != nil
+      prof.kernel_path = exact_k
+    else
+      prof.kernel_path = ""
+      prof.initrd_paths = Array[String].new()
+    end
+  end
+  if prof.initrd_paths.len > 0
+    resolved = Array[String].new()
+    all_ok = true
+    ii: Usize = 0
+    while ii < prof.initrd_paths.len
+      norm_i = str.to_lower(trim_leading_slash(replace_backslash(str.trim(prof.initrd_paths[ii]))))
+      exact_i = files_lower.get(norm_i)
+      if exact_i != nil
+        resolved.push(exact_i)
+      else
+        all_ok = false
+        break
+      end
+      ii += 1
+    end
+    if all_ok
+      prof.initrd_paths = resolved
+    else
+      prof.initrd_paths = Array[String].new()
+    end
+  end
+
+  # Detect casper directory (handles standard /casper and Pop!_OS /casper_pop-os_.../).
+  casper_kernel = find_in_casper_dir(all_files, files_lower, "vmlinuz")
+  casper_squash = find_in_casper_dir(all_files, files_lower, "squashfs")
+  if casper_squash.len > 0
+    prof.casper_dir = path_dir_posix(casper_squash)
+  elsif casper_kernel.len > 0
+    prof.casper_dir = path_dir_posix(casper_kernel)
+  end
+
+  lbl_upper = str.to_upper("#{volume_label} #{file_name}")
+  is_pop = str.contains(lbl_upper, "POP_OS") or str.contains(lbl_upper, "POP-OS") or str.contains(lbl_upper, "POP!_OS") or str.contains(str.to_lower(prof.casper_dir), "pop-os") or str.contains(str.to_lower(prof.kernel_args), "hostname=pop-os")
+  is_omarchy = str.contains(lbl_upper, "OMARCHY") or find_first_one(all_files, files_lower, "omarchy/", "").len > 0 or str.contains(str.to_lower(prof.kernel_args), "omarchy")
+  is_nixos = str.contains(lbl_upper, "NIXOS") or find_first_one(all_files, files_lower, "nix-store.squashfs", "").len > 0 or find_first_one(all_files, files_lower, "boot/nix/", "").len > 0 or str.contains(str.to_lower(prof.kernel_args), "init=/nix/store/")
+  is_alpine = str.contains(lbl_upper, "ALPINE") or (find_first_one(all_files, files_lower, "apks/", "").len > 0 and find_first_one(all_files, files_lower, "boot/", "modloop").len > 0)
+  is_steamos = str.contains(lbl_upper, "STEAMOS") or find_first_one(all_files, files_lower, "efi/steamos/", "").len > 0
+
+  if is_omarchy
+    prof.family = distro_omarchy()
+  elsif is_steamos
+    prof.family = distro_steamos()
+  elsif is_nixos
+    prof.family = distro_nixos()
+  elsif is_alpine
+    prof.family = distro_alpine()
+  elsif str.contains(lbl_upper, "VOID")
+    prof.family = distro_void()
+  elsif is_pop
+    prof.family = distro_pop_os()
+  elsif casper_kernel.len > 0 or casper_squash.len > 0
+    prof.family = distro_ubuntu()
+  elsif find_first_one(all_files, files_lower, "manjaro/", "").len > 0 or str.contains(lbl_upper, "MANJARO")
+    prof.family = distro_manjaro()
+  elsif find_first_one(all_files, files_lower, "arch/boot/", "vmlinuz").len > 0 or str.contains(lbl_upper, "ARCH") or str.contains(lbl_upper, "ENDEAVOUR") or str.contains(lbl_upper, "CACHY") or str.contains(lbl_upper, "GARUDA")
+    prof.family = distro_arch()
+  elsif find_first_one(all_files, files_lower, "images/pxeboot/", "vmlinuz").len > 0 or str.contains(lbl_upper, "FEDORA") or str.contains(lbl_upper, "NOBARA") or str.contains(lbl_upper, "BAZZITE")
+    prof.family = distro_fedora()
+  elsif find_first_one(all_files, files_lower, "live/", "vmlinuz").len > 0 or find_first_one(all_files, files_lower, "live/", "squashfs").len > 0
+    prof.family = distro_debian()
+  elsif find_first_one(all_files, files_lower, "boot/x86_64/loader/", "linux").len > 0 or str.contains(lbl_upper, "OPENSUSE")
+    prof.family = distro_opensuse()
+  end
+
+  prof.badge = detect_distro_badge(prof.family, lbl_upper)
+
+  # Fill in fallback kernel/initrd paths if not resolved from boot configs.
+  if prof.kernel_path.len == 0
+    if prof.family == distro_pop_os() or prof.family == distro_ubuntu()
+      prof.kernel_path = casper_kernel
+      initrd = find_in_casper_dir(all_files, files_lower, "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_fedora()
+      prof.kernel_path = find_first_one(all_files, files_lower, "images/pxeboot/", "vmlinuz")
+      initrd = find_first_one(all_files, files_lower, "images/pxeboot/", "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_void()
+      prof.kernel_path = find_first_one(all_files, files_lower, "boot/", "vmlinuz")
+      initrd = find_first_one(all_files, files_lower, "boot/", "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_omarchy() or prof.family == distro_arch() or prof.family == distro_steamos()
+      kp_prefs = Array[String].new()
+      kp_prefs.push("arch/boot/x86_64/")
+      kp_prefs.push("boot/x86_64/")
+      kp_prefs.push("boot/")
+      prof.kernel_path = find_first_matching(all_files, files_lower, kp_prefs, "vmlinuz")
+      uc_prefs = Array[String].new()
+      uc_prefs.push("arch/boot/")
+      uc_prefs.push("boot/")
+      u1 = find_first_matching(all_files, files_lower, uc_prefs, "intel-ucode.img")
+      if u1.len > 0
+        prof.initrd_paths.push(u1)
+      end
+      u2 = find_first_matching(all_files, files_lower, uc_prefs, "amd-ucode.img")
+      if u2.len > 0
+        prof.initrd_paths.push(u2)
+      end
+      initrd = find_first_matching(all_files, files_lower, kp_prefs, "initramfs")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_manjaro()
+      prof.kernel_path = find_first_one(all_files, files_lower, "boot/", "vmlinuz")
+      u1 = find_first_one(all_files, files_lower, "boot/", "intel_ucode.img")
+      if u1.len > 0
+        prof.initrd_paths.push(u1)
+      end
+      u2 = find_first_one(all_files, files_lower, "boot/", "amd_ucode.img")
+      if u2.len > 0
+        prof.initrd_paths.push(u2)
+      end
+      initrd = find_first_one(all_files, files_lower, "boot/", "initramfs")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_debian()
+      prof.kernel_path = find_first_one(all_files, files_lower, "live/", "vmlinuz")
+      initrd = find_first_one(all_files, files_lower, "live/", "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_opensuse()
+      prof.kernel_path = find_first_one(all_files, files_lower, "boot/x86_64/loader/", "linux")
+      initrd = find_first_one(all_files, files_lower, "boot/x86_64/loader/", "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_nixos()
+      prof.kernel_path = find_first_one(all_files, files_lower, "boot/", "bzimage")
+      if prof.kernel_path.len == 0
+        prof.kernel_path = find_first_one(all_files, files_lower, "boot/", "vmlinuz")
+      end
+      initrd = find_first_one(all_files, files_lower, "boot/", "initrd")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    elsif prof.family == distro_alpine()
+      prof.kernel_path = find_first_one(all_files, files_lower, "boot/", "vmlinuz")
+      initrd = find_first_one(all_files, files_lower, "boot/", "initramfs")
+      if initrd.len > 0
+        prof.initrd_paths.push(initrd)
+      end
+    end
+  elsif prof.initrd_paths.len == 0 and (prof.family == distro_pop_os() or prof.family == distro_ubuntu())
+    initrd = find_in_casper_dir(all_files, files_lower, "initrd")
+    if initrd.len > 0
+      prof.initrd_paths.push(initrd)
+    end
+  end
+
+  if prof.casper_dir.len == 0 and prof.kernel_path.len > 0 and (prof.family == distro_pop_os() or prof.family == distro_ubuntu())
+    prof.casper_dir = path_dir_posix(prof.kernel_path)
+  end
+
+  prof
+end
+
+def detect_linux_boot(iso_fs: ImageFs?, file_name: String, volume_label: String, fs_uuid: String) -> LinuxBootProfile
+  detect_linux_boot_with_efi(iso_fs, Array[EfiFileEntry].new(), file_name, volume_label, fs_uuid)
+end

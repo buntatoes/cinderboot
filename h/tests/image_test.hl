@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit tests for ISO9660, UDF 1.02, RawStream, Linux distro/boot-config detection, and image inspection.
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/binary" as binary
+import "std/str" as str
+import "std/result"
+import "src/io/block" as block
+import "src/image/imagefs" as imagefs
+import "src/image/iso9660" as iso9660
+import "src/image/udf" as udf
+import "src/image/efi" as efi
+import "src/image/distro" as distro
+import "src/image/detect" as detect
+import "src/image/stream" as stream
+
+def write_u16_tag(buf: Slice[U8], off: Usize, id: U16) -> Void
+  binary.put_u16_le(buf, off, id)
+end
+
+def make_udf_fid(name: String, is_dir: Bool, child_lbn: U32) -> Array[U8]
+  enc = Array[U8].new()
+  enc.push(8)
+  i: Usize = 0
+  while i < name.len
+    enc.push(name[i])
+    i += 1
+  end
+  rec_len = 38 + enc.len
+  rem = rec_len & 3
+  if rem != 0
+    rec_len += 4 - rem
+  end
+  b = Array[U8].new()
+  i = 0
+  while i < rec_len
+    b.push(0)
+    i += 1
+  end
+  binary.put_u16_le(b.as_slice, 0, 257)
+  if is_dir
+    b[18] = 0x02
+  end
+  b[19] = enc.len.to_u8
+  binary.put_u32_le(b.as_slice, 20, 2048)
+  binary.put_u32_le(b.as_slice, 24, child_lbn)
+  i = 0
+  while i < enc.len
+    b[38 + i] = enc[i]
+    i += 1
+  end
+  b
+end
+
+def copy_slice_into(dst: Slice[U8], dst_off: Usize, src: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < src.len
+    dst[dst_off + i] = src[i]
+    i += 1
+  end
+end
+
+def test_synthetic_udf_windows_iso_inspect() -> Void
+  sec_sz: Usize = 2048
+  total_len: Usize = 614400
+  img = Heap.alloc_slice[U8](total_len)
+  defer Heap.free_slice(img)
+
+  # Sector 256: AVDP -> MVDS at sector 32 (16 sectors).
+  avdp_off = 256 * sec_sz
+  write_u16_tag(img, avdp_off, 2)
+  binary.put_u32_le(img, avdp_off + 16, 32768)
+  binary.put_u32_le(img, avdp_off + 20, 32)
+
+  # Sector 32: Partition Descriptor (tag 5) starting at sector 64.
+  pd_off = 32 * sec_sz
+  write_u16_tag(img, pd_off, 5)
+  binary.put_u32_le(img, pd_off + 188, 64)
+  binary.put_u32_le(img, pd_off + 192, 180)
+
+  # Sector 33: Logical Volume Descriptor (tag 6).
+  lvd_off = 33 * sec_sz
+  write_u16_tag(img, lvd_off, 6)
+  vname = "WIN11_TEST"
+  img[lvd_off + 84] = 8
+  copy_slice_into(img, lvd_off + 85, vname.slice(0, vname.len))
+  img[lvd_off + 211] = (1 + vname.len).to_u8
+  binary.put_u32_le(img, lvd_off + 212, 2048)
+  binary.put_u32_le(img, lvd_off + 248, 2048)
+  binary.put_u32_le(img, lvd_off + 252, 0)
+
+  # Sector 34: Terminating Descriptor (tag 8).
+  write_u16_tag(img, 34 * sec_sz, 8)
+
+  # Partition LBN 0: File Set Descriptor (tag 256), root ICB at LBN 1.
+  fsd_off = 64 * sec_sz
+  write_u16_tag(img, fsd_off, 256)
+  binary.put_u32_le(img, fsd_off + 400, 2048)
+  binary.put_u32_le(img, fsd_off + 404, 1)
+
+  # Partition LBN 1: Root Directory File Entry.
+  root_off = 65 * sec_sz
+  root_fids = make_udf_fid("sources", true, 2)
+  write_u16_tag(img, root_off, 261)
+  img[root_off + 27] = 4
+  binary.put_u16_le(img, root_off + 34, 3)
+  binary.put_u64_le(img, root_off + 56, root_fids.len.to_u64)
+  binary.put_u32_le(img, root_off + 172, root_fids.len.to_u32)
+  copy_slice_into(img, root_off + 176, root_fids.as_slice)
+
+  # Partition LBN 2: sources Directory File Entry.
+  src_off = 66 * sec_sz
+  f1 = make_udf_fid("boot.wim", false, 3)
+  f2 = make_udf_fid("install.wim", false, 4)
+  src_fids = Array[U8].new()
+  i: Usize = 0
+  while i < f1.len
+    src_fids.push(f1[i])
+    i += 1
+  end
+  i = 0
+  while i < f2.len
+    src_fids.push(f2[i])
+    i += 1
+  end
+  write_u16_tag(img, src_off, 261)
+  img[src_off + 27] = 4
+  binary.put_u16_le(img, src_off + 34, 3)
+  binary.put_u64_le(img, src_off + 56, src_fids.len.to_u64)
+  binary.put_u32_le(img, src_off + 172, src_fids.len.to_u32)
+  copy_slice_into(img, src_off + 176, src_fids.as_slice)
+
+  # Partition LBN 3: boot.wim (inline).
+  boot_off = 67 * sec_sz
+  boot_data = "MSWIM-BOOT-DATA"
+  write_u16_tag(img, boot_off, 261)
+  img[boot_off + 27] = 5
+  binary.put_u16_le(img, boot_off + 34, 3)
+  binary.put_u64_le(img, boot_off + 56, boot_data.len.to_u64)
+  binary.put_u32_le(img, boot_off + 172, boot_data.len.to_u32)
+  copy_slice_into(img, boot_off + 176, boot_data.slice(0, boot_data.len))
+
+  # Partition LBN 4: install.wim (short AD at LBN 5).
+  inst_off = 68 * sec_sz
+  inst_data = "MSWIM-INSTALL-PAYLOAD"
+  write_u16_tag(img, inst_off, 261)
+  img[inst_off + 27] = 5
+  binary.put_u16_le(img, inst_off + 34, 0)
+  binary.put_u64_le(img, inst_off + 56, inst_data.len.to_u64)
+  binary.put_u32_le(img, inst_off + 172, 8)
+  binary.put_u32_le(img, inst_off + 176, inst_data.len.to_u32)
+  binary.put_u32_le(img, inst_off + 180, 5)
+  copy_slice_into(img, 69 * sec_sz, inst_data.slice(0, inst_data.len))
+
+  iso_path = "#{fs.temp_dir()}/cinderboot_h_win11_syn.iso"
+  test.assert(fs.write_bytes(iso_path, img), "write synthetic UDF iso")
+  defer fs.remove(iso_path)
+
+  match detect.inspect(iso_path)
+  when .ok(info)
+    test.assert_eq_str(info.kind, detect.kind_windows_iso(), "detected windows-iso")
+    test.assert_eq_str(info.volume_label, "WIN11_TEST", "UDF volume label")
+    test.assert_eq_str(info.recommended_mode, "windows-fat32", "recommended mode windows-fat32")
+  when .err(e)
+    test.fail("inspect failed: #{e}")
+  end
+
+  match udf.open_udf(block.from_slice(img), total_len.to_i64)
+  when .ok(ufs)
+    match ufs.read_file_bytes("sources/install.wim")
+    when .ok(got)
+      test.assert_eq_str(got.as_slice.to_string, inst_data, "UDF install.wim content")
+    when .err(e)
+      test.fail("read_file_bytes install.wim failed: #{e}")
+    end
+
+    match ufs.open_block("sources/install.wim")
+    when .ok(bdev)
+      part = StaticArray[U8, 7].zero()
+      match bdev.read_exact_at(part.as_slice, 6)
+      when .ok(_)
+        test.assert_eq_str(part.as_slice.to_string, "INSTALL", "UDF open_block random read_at")
+      when .err(e)
+        test.fail("open_block read_at failed: #{e}")
+      end
+    when .err(e)
+      test.fail("open_block failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_udf failed: #{e}")
+  end
+end
+
+def test_iso9660_uuid_prefers_modification() -> Void
+  c = "2024010100000000"
+  m = "2024091518304500"
+  z = "0000000000000000"
+  test.assert_eq_str(
+    iso9660.parse_iso9660_uuid(c.slice(0, c.len), m.slice(0, m.len)),
+    "2024-09-15-18-30-45-00",
+    "ISO9660 UUID prefers modification timestamp"
+  )
+  test.assert_eq_str(
+    iso9660.parse_iso9660_uuid(c.slice(0, c.len), z.slice(0, z.len)),
+    "2024-01-01-00-00-00-00",
+    "ISO9660 UUID falls back to creation timestamp"
+  )
+end
+
+def make_efi_file(p: String, txt: String) -> EfiFileEntry
+  arr = Array[U8].new()
+  i: Usize = 0
+  while i < txt.len
+    arr.push(txt[i])
+    i += 1
+  end
+  EfiFileEntry.new(p, arr)
+end
+
+def test_detect_pop_os_from_efi_loader_and_isolinux() -> Void
+  casper_dir = "casper_pop-os_22.04_amd64_nvidia_debug_42"
+  iso = imagefs.new_mem_fs("ISO9660 (Rock Ridge)", "Pop_OS 22.04 amd64 Nvidia")
+  imagefs.add_mem_file(iso, "#{casper_dir}/vmlinuz.efi", "POP-KERNEL")
+  imagefs.add_mem_file(iso, "#{casper_dir}/initrd.gz", "POP-INITRD")
+  imagefs.add_mem_file(iso, "#{casper_dir}/filesystem.squashfs", "POP-SQUASHFS")
+
+  efi_files = Array[EfiFileEntry].new()
+  efi_files.push(make_efi_file("loader/entries/Pop_OS-recovery.conf", "title Recovery\nlinux /vmlinuz.efi\noptions boot=casper recovery\n"))
+  efi_files.push(make_efi_file(
+    "loader/entries/Pop_OS-current.conf",
+    "title Pop!_OS\nlinux /EFI/Pop_OS/vmlinuz.efi\ninitrd /EFI/Pop_OS/initrd.gz\noptions boot=casper hostname=pop-os username=pop-os noprompt\noptions modules_load=nvidia nvidia-drm.modeset=1 ---\n"
+  ))
+
+  prof = distro.detect_linux_boot_with_efi(iso, efi_files, "pop-os_22.04_amd64_nvidia_42.iso", "Pop_OS 22.04 amd64 Nvidia", "2024-09-15-18-30-45-00")
+  test.assert_eq_str(prof.family, distro.distro_pop_os(), "Pop!_OS family")
+  test.assert_eq_str(prof.kernel_path, "/#{casper_dir}/vmlinuz.efi", "Pop!_OS resolved kernel")
+  test.assert_eq_i64(prof.initrd_paths.len.to_i64, 1, "Pop!_OS initrd count")
+  test.assert_eq_str(prof.initrd_paths[0], "/#{casper_dir}/initrd.gz", "Pop!_OS resolved initrd")
+
+  args = prof.build_kernel_args("11111111-2222-3333-4444-555555555555")
+  test.assert(str.contains(args, "boot=casper"), "Pop!_OS has boot=casper")
+  test.assert(str.contains(args, "modules_load=nvidia"), "Pop!_OS has nvidia flag")
+  test.assert(str.contains(args, "live-media-path=/#{casper_dir}"), "Pop!_OS has live-media-path")
+  test.assert(str.contains(args, "live-media=/dev/disk/by-partuuid/11111111-2222-3333-4444-555555555555"), "Pop!_OS has PARTUUID")
+  idx_lm = str.index_of(args, "live-media=/dev/disk/by-partuuid/")
+  idx_dd = str.index_of(args, "---")
+  test.assert(idx_lm != nil and idx_dd != nil and idx_lm < idx_dd, "live-media inserted before ---")
+
+  # ISOLINUX include resolution test.
+  cdir2 = "casper_pop-os_24.04_amd64_intel_debug_12"
+  iso2 = imagefs.new_mem_fs("ISO9660 (Rock Ridge)", "POP_OS")
+  imagefs.add_mem_file(iso2, "#{cdir2}/vmlinuz.efi", "K")
+  imagefs.add_mem_file(iso2, "#{cdir2}/initrd.gz", "I")
+  imagefs.add_mem_file(iso2, "#{cdir2}/filesystem.squashfs", "S")
+  imagefs.add_mem_file(iso2, "isolinux/isolinux.cfg", "default vesamenu.c32\ninclude live.cfg\n")
+  imagefs.add_mem_file(iso2, "isolinux/live.cfg", "label live\n  menu label Try or Install Pop!_OS\n  kernel /#{cdir2}/vmlinuz.efi\n  append initrd=/#{cdir2}/initrd.gz boot=casper live-media-path=/#{cdir2} hostname=pop-os username=pop-os noprompt ---\n")
+
+  prof2 = distro.detect_linux_boot(iso2, "pop-os_24.04_amd64_intel_12.iso", "POP_OS", "2025-10-01-12-00-00-00")
+  test.assert_eq_str(prof2.family, distro.distro_pop_os(), "ISOLINUX Pop!_OS family")
+  test.assert_eq_str(prof2.kernel_path, "/#{cdir2}/vmlinuz.efi", "ISOLINUX kernel path")
+  test.assert_eq_str(prof2.initrd_paths[0], "/#{cdir2}/initrd.gz", "ISOLINUX initrd path")
+end
+
+def test_detect_omarchy_limine_and_expanded_distros() -> Void
+  iso = imagefs.new_mem_fs("ISO9660 (Rock Ridge)", "OMARCHY_2026")
+  imagefs.add_mem_file(iso, "arch/boot/x86_64/vmlinuz-linux", "K")
+  imagefs.add_mem_file(iso, "arch/boot/intel-ucode.img", "U")
+  imagefs.add_mem_file(iso, "arch/boot/x86_64/initramfs-linux.img", "I")
+  imagefs.add_mem_file(
+    iso,
+    "boot/limine/limine.conf",
+    "timeout: 5\n/UEFI Memtest\n    protocol: efi_chainload\n    path: boot():/EFI/BOOT/memtest.efi\n/Omarchy Fallback\n    protocol: linux\n    kernel_path: boot():/arch/boot/x86_64/vmlinuz-linux\n    kernel_cmdline: archisobasedir=arch fallback\n/Omarchy Live\n    protocol: linux\n    kernel_path: boot():/arch/boot/x86_64/vmlinuz-linux\n    module_path: boot():/arch/boot/intel-ucode.img\n    module_path: boot():/arch/boot/x86_64/initramfs-linux.img\n    kernel_cmdline: archisobasedir=arch archisolabel=OMARCHY_2026 quiet splash\n"
+  )
+
+  prof = distro.detect_linux_boot(iso, "omarchy-2026.iso", "OMARCHY_2026", "2026-04-01-12-00-00-00")
+  test.assert_eq_str(prof.family, distro.distro_omarchy(), "Omarchy family")
+  test.assert_eq_str(prof.badge_label(), "OMARCHY", "Omarchy badge")
+  test.assert_eq_str(prof.kernel_path, "/arch/boot/x86_64/vmlinuz-linux", "Omarchy kernel")
+  test.assert_eq_i64(prof.initrd_paths.len.to_i64, 2, "Omarchy 2 initrds")
+
+  uuid = "12345678-90ab-cdef-1234-567890abcdef"
+  args = prof.build_kernel_args(uuid)
+  test.assert(str.contains(args, "archisodevice=/dev/disk/by-partuuid/#{uuid}"), "Omarchy PARTUUID pin")
+  test.assert(!str.contains(args, "archisolabel="), "Omarchy stripped archisolabel")
+
+  safe = prof.build_safe_graphics_args(uuid)
+  test.assert(str.contains(safe, "nomodeset"), "Safe Graphics has nomodeset")
+  test.assert(!str.contains(safe, "quiet"), "Safe Graphics strips quiet")
+  test.assert(!str.contains(safe, "splash"), "Safe Graphics strips splash")
+
+  ram = prof.build_copy_to_ram_args(uuid)
+  test.assert_eq_bool(ram.supported, true, "Omarchy Copy-to-RAM supported")
+  test.assert(str.contains(ram.args, "copytoram=y"), "Omarchy copytoram=y")
+
+  # NixOS, Alpine, CachyOS, Bazzite, SteamOS profile checks.
+  nix = imagefs.new_mem_fs("ISO9660", "nixos-graphical-25.05")
+  imagefs.add_mem_file(nix, "nix-store.squashfs", "N")
+  imagefs.add_mem_file(nix, "boot/bzImage", "K")
+  imagefs.add_mem_file(nix, "boot/initrd", "I")
+  p_nix = distro.detect_linux_boot(nix, "nixos-graphical-25.05-x86_64-linux.iso", "nixos-graphical-25.05", "")
+  test.assert_eq_str(p_nix.family, distro.distro_nixos(), "NixOS family")
+  test.assert_eq_str(p_nix.badge_label(), "NIXOS", "NixOS badge")
+  test.assert_eq_bool(p_nix.build_copy_to_ram_args(uuid).supported, true, "NixOS Copy-to-RAM")
+
+  alp = imagefs.new_mem_fs("ISO9660", "alpine-ext 3.21")
+  imagefs.add_mem_file(alp, "apks/x86_64/APKINDEX.tar.gz", "A")
+  imagefs.add_mem_file(alp, "boot/vmlinuz-lts", "K")
+  imagefs.add_mem_file(alp, "boot/initramfs-lts", "I")
+  imagefs.add_mem_file(alp, "boot/modloop-lts", "M")
+  p_alp = distro.detect_linux_boot(alp, "alpine-extended-3.21-x86_64.iso", "alpine-ext 3.21", "")
+  test.assert_eq_str(p_alp.family, distro.distro_alpine(), "Alpine family")
+  test.assert_eq_bool(p_alp.build_copy_to_ram_args(uuid).supported, false, "Alpine Copy-to-RAM unsupported")
+
+  baz = imagefs.new_mem_fs("ISO9660", "Bazzite-41")
+  imagefs.add_mem_file(baz, "images/pxeboot/vmlinuz", "K")
+  imagefs.add_mem_file(baz, "images/pxeboot/initrd.img", "I")
+  p_baz = distro.detect_linux_boot(baz, "bazzite-deck-stable-amd64.iso", "Bazzite-41", "")
+  test.assert_eq_str(p_baz.family, distro.distro_fedora(), "Bazzite Fedora family")
+  test.assert_eq_str(p_baz.badge_label(), "BAZZITE", "Bazzite badge")
+  test.assert(str.contains(p_baz.build_copy_to_ram_args(uuid).args, "rd.live.ram=1"), "Bazzite rd.live.ram=1")
+end

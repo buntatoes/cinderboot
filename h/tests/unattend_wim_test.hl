@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit tests for Windows autounattend.xml generator and WIM splitter.
+
+import "std/test" as test
+import "std/result"
+import "std/io"
+import "std/str" as str
+import "std/binary" as binary
+import "src/io/block" as block
+import "src/hash/sha1" as sha1
+import "src/hash/sha256" as sha256
+import "src/unattend/unattend" as unattend
+import "src/wim/split" as wim
+
+def test_unattend_disabled_and_enabled() -> Void
+  r0 = unattend.generate(unattend.default_options())
+  match r0
+  when .ok(v)
+    test.assert(v == nil, "disabled options return nil")
+  when .err(e)
+    test.fail("disabled generate error: #{e}")
+  end
+
+  opts = UnattendOptions.new(true, true, true, true, "AdminUser")
+  r1 = unattend.generate(opts)
+  match r1
+  when .ok(xml)
+    if xml == nil
+      test.fail("enabled generate returned nil")
+      return
+    end
+    test.assert(str.contains(xml, "BypassTPMCheck"), "contains BypassTPMCheck")
+    test.assert(str.contains(xml, "BypassSecureBootCheck"), "contains BypassSecureBootCheck")
+    test.assert(str.contains(xml, "BypassRAMCheck"), "contains BypassRAMCheck")
+    test.assert(str.contains(xml, "BypassStorageCheck"), "contains BypassStorageCheck")
+    test.assert(str.contains(xml, "BypassNRO"), "contains BypassNRO")
+    test.assert(str.contains(xml, "PreventDeviceEncryption"), "contains PreventDeviceEncryption")
+    test.assert(str.contains(xml, "<ProtectYourPC>3</ProtectYourPC>"), "contains ProtectYourPC")
+    test.assert(str.contains(xml, "<Name>AdminUser</Name>"), "contains AdminUser")
+  when .err(e)
+    test.fail("enabled generate error: #{e}")
+  end
+end
+
+def test_unattend_username_sanitization() -> Void
+  # Symbol-only username must not emit empty XML.
+  r0 = unattend.generate(UnattendOptions.new(false, false, false, false, "!!!@@@###"))
+  match r0
+  when .ok(v)
+    test.assert(v == nil, "symbol-only username returns nil")
+  when .err(e)
+    test.fail("symbol-only username error: #{e}")
+  end
+
+  # Multi-byte UTF-8 + >20 chars must filter cleanly without mid-rune corruption.
+  r1 = unattend.generate(UnattendOptions.new(false, false, false, false, "ééééééééééAdmin_User_1234567890"))
+  match r1
+  when .ok(xml)
+    if xml == nil
+      test.fail("utf8 username returned nil")
+      return
+    end
+    test.assert(str.contains(xml, "<Name>Admin_User_123456789</Name>"), "sanitized UTF-8 username capped at 20")
+  when .err(e)
+    test.fail("utf8 username error: #{e}")
+  end
+end
+
+def repeat_str_bytes(s: String, count: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < count
+    j: Usize = 0
+    while j < s.len
+      out.push(s[j])
+      j += 1
+    end
+    i += 1
+  end
+  out
+end
+
+def build_synthetic_wim(payloads: Array[Array[U8]], xml_str: String) -> Array[U8]
+  buf = ByteBuf.new()
+  hdr = StaticArray[U8, 208].zero()
+  hdr[0] = 77
+  hdr[1] = 83
+  hdr[2] = 87
+  hdr[3] = 73
+  hdr[4] = 77
+  binary.put_u32_le(hdr.as_slice, 8, 208)
+  binary.put_u32_le(hdr.as_slice, 12, 0x00010D00)
+  binary.put_u32_le(hdr.as_slice, 20, 32768)
+  guid = "0123456789ABCDEF"
+  gi: Usize = 0
+  while gi < 16
+    hdr[24 + gi] = guid[gi]
+    gi += 1
+  end
+  binary.put_u16_le(hdr.as_slice, 40, 1)
+  binary.put_u16_le(hdr.as_slice, 42, 1)
+  binary.put_u32_le(hdr.as_slice, 44, 1)
+  buf.write_slice(hdr.as_slice)
+
+  entries = Array[LookupEntry].new()
+  idx: Usize = 0
+  while idx < payloads.len
+    p = payloads[idx]
+    off = buf.len().to_u64
+    buf.write_slice(p.as_slice)
+    flags: U8 = 0
+    if idx == 0
+      flags = 0x02
+    end
+    rh = ResHdrShort.new(p.len.to_u64, flags, off, p.len.to_u64)
+    entries.push(LookupEntry.new(rh, 1, 1, sha1.sum(p.as_slice)))
+    idx += 1
+  end
+
+  table_off = buf.len().to_u64
+  eb = StaticArray[U8, 50].zero()
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    wim.encode_res_hdr_short(eb.as_slice.slice(0, 24), e.res)
+    binary.put_u16_le(eb.as_slice, 24, e.part_number)
+    binary.put_u32_le(eb.as_slice, 26, e.ref_count)
+    k: Usize = 0
+    while k < 20
+      eb[30 + k] = e.hash[k]
+      k += 1
+    end
+    buf.write_slice(eb.as_slice)
+    i += 1
+  end
+  table_len = (entries.len * 50).to_u64
+
+  xml_off = buf.len().to_u64
+  buf.write_str(xml_str)
+
+  raw = buf.data
+  wim.encode_res_hdr_short(raw.as_slice.slice(48, 72), ResHdrShort.new(table_len, 0, table_off, table_len))
+  wim.encode_res_hdr_short(raw.as_slice.slice(72, 96), ResHdrShort.new(xml_str.len.to_u64, 0, xml_off, xml_str.len.to_u64))
+  wim.encode_res_hdr_short(raw.as_slice.slice(96, 120), entries[0].res)
+  binary.put_u32_le(raw.as_slice, 120, 1)
+  raw
+end
+
+def test_wim_split_roundtrip() -> Void
+  payloads = Array[Array[U8]].new()
+  payloads.push(repeat_str_bytes("META", 1024))
+  payloads.push(repeat_str_bytes("AAA1", 16384))
+  payloads.push(repeat_str_bytes("BBB2", 16384))
+  payloads.push(repeat_str_bytes("CCC3", 16384))
+  xml_str = "<WIM><TOTALBYTES>200704</TOTALBYTES><IMAGE INDEX=\"1\"><NAME>Test</NAME></IMAGE></WIM>"
+
+  raw = build_synthetic_wim(payloads, xml_str)
+  dev = block.from_slice(raw.as_slice)
+
+  plan_res = wim.plan_split(dev, 102400)
+  match plan_res
+  when .ok(plan)
+    test.assert_eq_i64(plan.total_parts().to_i64, 3, "wim split into 3 SWM parts")
+    parts = Array[Array[U8]].new()
+    pi: Usize = 0
+    while pi < plan.parts.len
+      pr = plan.open_part(pi)
+      out = Array[U8].new()
+      buf = Heap.alloc_slice[U8](8192)
+      defer Heap.free_slice(buf)
+      while true
+        n_res = pr.read(buf)
+        match n_res
+        when .ok(n)
+          if n == 0
+            break
+          end
+          k: Usize = 0
+          while k < n
+            out.push(buf[k])
+            k += 1
+          end
+        when .err(e)
+          test.fail("wim read part failed: #{e}")
+          break
+        end
+      end
+      test.assert_eq_i64(out.len.to_i64, pr.exact_size().to_i64, "wim part exact_size matches streamed bytes")
+      parts.push(out)
+      pi += 1
+    end
+
+    # Parse every generated SWM header, verify XML, verify SHA-1 of every entry.
+    recovered_count: I64 = 0
+    pi = 0
+    while pi < parts.len
+      pb = parts[pi]
+      ph_res = wim.parse_header(block.from_slice(pb.as_slice))
+      match ph_res
+      when .ok(ph)
+        test.assert_eq_i64(ph.part_number.to_i64, (pi + 1).to_i64, "part_number matches")
+        test.assert_eq_i64(ph.total_parts.to_i64, 3, "total_parts == 3")
+        test.assert((ph.flags & 0x00000008) != 0, "FLAG_HEADER_SPANNED set")
+        got_xml = pb.as_slice.slice(ph.xml_data.offset.to_usize, (ph.xml_data.offset + ph.xml_data.size).to_usize).to_string
+        test.assert_eq_str(got_xml, xml_str, "SWM XML matches")
+
+        tbl = pb.as_slice.slice(ph.offset_table.offset.to_usize, (ph.offset_table.offset + ph.offset_table.size).to_usize)
+        cnt = tbl.len / 50
+        ei: Usize = 0
+        while ei < cnt
+          eb = tbl.slice(ei * 50, (ei + 1) * 50)
+          rh = wim.parse_res_hdr_short(eb.slice(0, 24))
+          pn = binary.get_u16_le(eb, 24)
+          test.assert_eq_i64(pn.to_i64, (pi + 1).to_i64, "entry partNumber matches")
+          blob = pb.as_slice.slice(rh.offset.to_usize, (rh.offset + rh.size).to_usize)
+          got_h = sha1.sum(blob)
+          hi: Usize = 0
+          ok_h = true
+          while hi < 20
+            if got_h[hi] != eb[30 + hi]
+              ok_h = false
+            end
+            hi += 1
+          end
+          test.assert(ok_h, "SWM entry SHA-1 matches")
+          recovered_count += 1
+          ei += 1
+        end
+      when .err(e)
+        test.fail("parse SWM header failed: #{e}")
+      end
+      pi += 1
+    end
+    test.assert_eq_i64(recovered_count, 4, "recovered all 4 resources")
+  when .err(e)
+    test.fail("plan_split failed: #{e}")
+  end
+
+  test.assert_eq_str(wim.part_file_name("install", 1), "install.swm", "part 1 name")
+  test.assert_eq_str(wim.part_file_name("install", 2), "install2.swm", "part 2 name")
+end

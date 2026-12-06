@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit and loopback HTTP/SSE integration tests for Cinderboot desktop UI server.
+
+import "std/test" as test
+import "std/http" as http
+import "std/net" as net
+import "std/json" as json
+import "std/map"
+import "std/str" as str
+import "std/fs" as fs
+import "std/time" as time
+import "std/thread" as thread
+import "std/result"
+import "src/flash/job" as job
+import "src/ui/server" as ui_srv
+
+def test_broadcast_preserves_terminal_event_when_full() -> Void
+  icon = Embed.bytes("../assets/icon.svg")
+  st = ServerState.new("tok", "127.0.0.1:1", 1, icon, "<html></html>", nil)
+  sub = EventSub.new(2)
+  st.add_sub(sub)
+
+  st.broadcast(ProgressEvent.new("flashing", 0, 0, 0.0, 10.0, "10%"))
+  st.broadcast(ProgressEvent.new("flashing", 0, 0, 0.0, 20.0, "20%"))
+  # Queue is now full; terminal event must evict oldest tick and land.
+  st.broadcast(ProgressEvent.new("complete", 0, 0, 0.0, 100.0, "Done", "", true))
+  sub.close()
+
+  saw_done = false
+  while true
+    ev = sub.pop_blocking()
+    if ev == nil
+      break
+    end
+    if ev.done and ev.phase == "complete"
+      saw_done = true
+    end
+  end
+  test.assert(saw_done, "terminal Done event preserved when subscriber buffer full")
+end
+
+def test_quit_cancels_active_flash() -> Void
+  icon = Embed.bytes("../assets/icon.svg")
+  st = ServerState.new("secret123", "127.0.0.1:9999", 9999, icon, "<html></html>", nil)
+  ct = CancelToken.new()
+  st.active = true
+  st.cancel_tok = ct
+
+  hdrs = StrMap.new()
+  hdrs.set("host", "127.0.0.1:9999")
+  hdrs.set("x-cinderboot-token", "secret123")
+  req = HttpRequest.new("POST", "/api/quit", "", hdrs, "")
+  resp = st.handle_request(req)
+  test.assert_eq_i64(resp.status.to_i64, 200, "POST /api/quit returns 200")
+  test.assert_eq_bool(ct.is_cancelled(), true, "POST /api/quit cancels active flash")
+end
+
+def test_loopback_http_security_and_sse() -> Void
+  icon = Embed.bytes("../assets/icon.svg")
+  match ui_srv.start_desktop_server(RunOptions.new(0, true, icon))
+  when .ok(st)
+    srv_thr = thread.spawn(fn() -> Void do
+      st.serve_loop()
+    end)
+
+    port = st.port
+    tok = st.token
+
+    # 1. GET / returns rendered HTML with injected token + security headers.
+    match http.http_get("127.0.0.1", port, "/")
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 200, "GET / status 200")
+      test.assert(str.contains(r.body, tok), "index.html contains session token")
+      test.assert((r.header("X-Content-Type-Options") ?? "") == "nosniff", "nosniff header present")
+      test.assert((r.header("Cache-Control") ?? "") == "no-store", "no-store header present")
+    when .err(e)
+      test.fail("GET / failed: #{e}")
+    end
+
+    # 2. GET /icon.svg returns embedded SVG.
+    match http.http_get("127.0.0.1", port, "/icon.svg")
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 200, "GET /icon.svg status 200")
+      test.assert(str.contains(r.body, "<svg"), "icon.svg contains <svg")
+    when .err(e)
+      test.fail("GET /icon.svg failed: #{e}")
+    end
+
+    # 3. Missing token on /api/drives returns 401.
+    match http.http_get("127.0.0.1", port, "/api/drives")
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 401, "unauthenticated /api/drives rejected with 401")
+    when .err(e)
+      test.fail("unauth /api/drives failed: #{e}")
+    end
+
+    # 4. Authenticated /api/drives returns 200 JSON array.
+    auth = StrMap.new()
+    auth.set("X-Cinderboot-Token", tok)
+    match http.http_request("127.0.0.1", port, "GET", "/api/drives", "", "text/plain", auth)
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 200, "authenticated /api/drives returns 200")
+      test.assert(str.starts_with(str.trim(r.body), "["), "/api/drives returns JSON array")
+    when .err(e)
+      test.fail("auth /api/drives failed: #{e}")
+    end
+
+    # 5. Authenticated /api/inspect inspects a real temp file.
+    tmp_raw = "#{fs.temp_dir()}/cinderboot_h_ui_inspect.img"
+    _ = fs.write_file(tmp_raw, "RAW-IMAGE-PAYLOAD")
+    defer fs.remove(tmp_raw)
+    body_f = Array[JsonField].new()
+    body_f.push(JsonField.new("path", json.j_str(tmp_raw)))
+    match http.http_request("127.0.0.1", port, "POST", "/api/inspect", json.stringify(json.j_obj(body_f)), "application/json", auth)
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 200, "POST /api/inspect returns 200")
+      test.assert(str.contains(r.body, "\"kind\":\"raw-image\""), "/api/inspect detects raw-image")
+      test.assert(str.contains(r.body, "\"size_human\":\"17 B\""), "/api/inspect includes size_human")
+    when .err(e)
+      test.fail("POST /api/inspect failed: #{e}")
+    end
+
+    # 6. Bad Host header returns 403 Forbidden (DNS rebinding protection).
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c)
+      defer c.close()
+      _ = c.write_str("GET / HTTP/1.1\r\nHost: evil.example:1234\r\nConnection: close\r\n\r\n")
+      match c.read_str(4096)
+      when .ok(raw_resp)
+        test.assert(str.contains(raw_resp, "403 Forbidden"), "invalid Host header returns 403")
+      when .err(e)
+        test.fail("bad host read failed: #{e}")
+      end
+    when .err(e)
+      test.fail("bad host connect failed: #{e}")
+    end
+
+    # 7. Concurrent SSE client receives live broadcasted ProgressEvent.
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(sc)
+      defer sc.close()
+      _ = sc.write_str("GET /api/events?token=#{tok} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\nConnection: keep-alive\r\n\r\n")
+      time.sleep_ms(60)
+      st.broadcast(ProgressEvent.new("complete", 1024, 1024, 0.0, 100.0, "SSE OK", "", true))
+      match sc.read_str(4096)
+      when .ok(sse_chunk)
+        got = sse_chunk
+        if !str.contains(got, "SSE OK")
+          match sc.read_str(4096)
+          when .ok(more)
+            got = got + more
+          when .err(_)
+          end
+        end
+        test.assert(str.contains(got, "text/event-stream"), "SSE response content-type")
+        test.assert(str.contains(got, "SSE OK"), "SSE delivered broadcasted ProgressEvent")
+      when .err(e)
+        test.fail("SSE read failed: #{e}")
+      end
+    when .err(e)
+      test.fail("SSE connect failed: #{e}")
+    end
+
+    # 8. POST /api/quit cleanly stops server.
+    match http.http_request("127.0.0.1", port, "POST", "/api/quit", "", "text/plain", auth)
+    when .ok(r)
+      test.assert_eq_i64(r.status.to_i64, 200, "POST /api/quit returns 200")
+    when .err(e)
+      test.fail("POST /api/quit failed: #{e}")
+    end
+    _ = srv_thr.join()
+  when .err(e)
+    test.fail("start_desktop_server failed: #{e}")
+  end
+end

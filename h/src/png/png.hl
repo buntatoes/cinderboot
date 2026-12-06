@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H 8-bit RGBA PNG encoder (RFC 2083, Sub-filtered fixed-Huffman zlib).
+
+import "std/result"
+import "std/binary" as binary
+import "src/hash/crc32" as crc32
+import "src/hash/adler32" as adler32
+import "src/compress/flate" as flate
+
+class RgbaImage
+  width: U32
+  height: U32
+  pix: Slice[U8]
+  freed: Bool
+
+  def initialize(@width: U32, @height: U32)
+    n = @width.to_usize * @height.to_usize * 4
+    @pix = Heap.alloc_slice[U8](n)
+    @freed = false
+    i: Usize = 0
+    while i < n
+      @pix[i] = 0
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def set_rgba(x: U32, y: U32, r: U8, g: U8, b: U8, a: U8) -> Void
+    if x >= @width or y >= @height
+      return
+    end
+    off = (y.to_usize * @width.to_usize + x.to_usize) * 4
+    @pix[off] = r
+    @pix[off + 1] = g
+    @pix[off + 2] = b
+    @pix[off + 3] = a
+  end
+
+  @[nogc]
+  def get_r(x: U32, y: U32) -> U8
+    @pix[(y.to_usize * @width.to_usize + x.to_usize) * 4]
+  end
+
+  @[nogc]
+  def get_g(x: U32, y: U32) -> U8
+    @pix[(y.to_usize * @width.to_usize + x.to_usize) * 4 + 1]
+  end
+
+  @[nogc]
+  def get_b(x: U32, y: U32) -> U8
+    @pix[(y.to_usize * @width.to_usize + x.to_usize) * 4 + 2]
+  end
+
+  @[nogc]
+  def get_a(x: U32, y: U32) -> U8
+    @pix[(y.to_usize * @width.to_usize + x.to_usize) * 4 + 3]
+  end
+
+  def close() -> Void
+    if !@freed
+      Heap.free_slice(@pix)
+      @freed = true
+    end
+  end
+end
+
+def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def append_chunk(out: Array[U8], tag: String, payload: Slice[U8]) -> Void
+  push_u32_be(out, payload.len.to_u32)
+  crc = Crc32.new()
+  i: Usize = 0
+  while i < 4
+    b = tag[i]
+    out.push(b)
+    crc.update_byte(b)
+    i += 1
+  end
+  crc.update(payload)
+  i = 0
+  while i < payload.len
+    out.push(payload[i])
+    i += 1
+  end
+  push_u32_be(out, crc.finish())
+end
+
+def encode_rgba(width: U32, height: U32, rgba: Slice[U8]) -> Result[Array[U8], String]
+  if width == 0 or height == 0
+    return Result[Array[U8], String].err("PNG dimensions must be positive")
+  end
+  row_bytes = width.to_usize * 4
+  expected = row_bytes * height.to_usize
+  if rgba.len < expected
+    return Result[Array[U8], String].err("RGBA buffer smaller than width*height*4")
+  end
+
+  # Apply PNG Sub filter (type 1, bpp=4) to every scanline.
+  filt_len = height.to_usize * (1 + row_bytes)
+  filtered = Heap.alloc_slice[U8](filt_len)
+  defer Heap.free_slice(filtered)
+
+  y: Usize = 0
+  while y < height.to_usize
+    src_row = y * row_bytes
+    dst_row = y * (1 + row_bytes)
+    filtered[dst_row] = 1
+    x: Usize = 0
+    while x < row_bytes
+      cur = rgba[src_row + x].to_i32
+      left: I32 = 0
+      if x >= 4
+        left = rgba[src_row + x - 4].to_i32
+      end
+      filtered[dst_row + 1 + x] = ((cur - left) & 0xFF).to_u8
+      x += 1
+    end
+    y += 1
+  end
+
+  deflated = flate.compress_fixed(filtered)
+  adler = adler32.checksum(filtered)
+
+  # Wrap DEFLATE payload in an RFC 1950 zlib stream.
+  zbuf = Array[U8].new()
+  zbuf.push(0x78)
+  zbuf.push(0x01)
+  i: Usize = 0
+  while i < deflated.len
+    zbuf.push(deflated[i])
+    i += 1
+  end
+  push_u32_be(zbuf, adler)
+
+  out = Array[U8].new()
+  # 8-byte PNG signature.
+  out.push(0x89)
+  out.push(0x50)
+  out.push(0x4E)
+  out.push(0x47)
+  out.push(0x0D)
+  out.push(0x0A)
+  out.push(0x1A)
+  out.push(0x0A)
+
+  # IHDR chunk (8-bit truecolor with alpha).
+  ihdr = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr.as_slice, 0, width)
+  binary.put_u32_be(ihdr.as_slice, 4, height)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  append_chunk(out, "IHDR", ihdr.as_slice)
+
+  # IDAT chunk.
+  append_chunk(out, "IDAT", zbuf.as_slice)
+
+  # IEND chunk.
+  empty = "".slice(0, 0)
+  append_chunk(out, "IEND", empty)
+
+  Result[Array[U8], String].ok(out)
+end
+
+def encode_image(img: RgbaImage) -> Result[Array[U8], String]
+  encode_rgba(img.width, img.height, img.pix)
+end

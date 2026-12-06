@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# IEEE 802.3 CRC-32 (polynomial 0xEDB88320, reflected).
+
+@[nogc]
+def crc32_byte_step(crc: U32, b: U8) -> U32
+  c = crc ^ b.to_u32
+  bit: I32 = 0
+  while bit < 8
+    if (c & 1) != 0
+      c = (c >> 1) ^ 0xEDB88320
+    else
+      c = c >> 1
+    end
+    bit += 1
+  end
+  c
+end
+
+class Crc32
+  table: StaticArray[U32, 256]
+  state: U32
+
+  def initialize()
+    @table = StaticArray[U32, 256].zero()
+    @state = 0xFFFFFFFF
+    i: Usize = 0
+    while i < 256
+      c: U32 = i.to_u32
+      bit: I32 = 0
+      while bit < 8
+        if (c & 1) != 0
+          c = (c >> 1) ^ 0xEDB88320
+        else
+          c = c >> 1
+        end
+        bit += 1
+      end
+      @table[i] = c
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def reset() -> Void
+    @state = 0xFFFFFFFF
+  end
+
+  @[nogc]
+  def update(data: Slice[U8]) -> Void
+    c = @state
+    i: Usize = 0
+    while i < data.len
+      idx = ((c ^ data[i].to_u32) & 0xFF).to_usize
+      c = @table[idx] ^ (c >> 8)
+      i += 1
+    end
+    @state = c
+  end
+
+  @[nogc]
+  def update_byte(b: U8) -> Void
+    idx = ((@state ^ b.to_u32) & 0xFF).to_usize
+    @state = @table[idx] ^ (@state >> 8)
+  end
+
+  @[nogc]
+  def finish() -> U32
+    @state ^ 0xFFFFFFFF
+  end
+end
+
+@[nogc]
+def checksum(data: Slice[U8]) -> U32
+  tbl = StaticArray[U32, 256].zero()
+  t_i: Usize = 0
+  while t_i < 256
+    c: U32 = t_i.to_u32
+    bit: I32 = 0
+    while bit < 8
+      if (c & 1) != 0
+        c = (c >> 1) ^ 0xEDB88320
+      else
+        c = c >> 1
+      end
+      bit += 1
+    end
+    tbl[t_i] = c
+    t_i += 1
+  end
+  crc: U32 = 0xFFFFFFFF
+  i: Usize = 0
+  while i < data.len
+    idx = ((crc ^ data[i].to_u32) & 0xFF).to_usize
+    crc = tbl[idx] ^ (crc >> 8)
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end

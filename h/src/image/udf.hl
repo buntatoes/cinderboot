@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H read-only OSTA UDF 1.02 (ECMA-167) parser for Windows 10/11 ISOs.
+
+import "std/result"
+import "std/binary" as binary
+import "std/utf16" as utf16
+import "std/str" as str
+import "std/io"
+import "src/io/block" as block
+import "src/image/imagefs" as imagefs
+
+const udf_sector_size: I64 = 2048
+
+struct UdfLongAd
+  length: U32
+  lbn: U32
+  part: U16
+end
+
+class UdfFileEntryInfo
+  is_dir: Bool
+  info_len: U64
+  has_inline: Bool
+  inline_data: Array[U8]
+  extents: Array[BlockExtent]
+
+  def initialize(
+    @is_dir: Bool,
+    @info_len: U64,
+    @has_inline: Bool,
+    @inline_data: Array[U8],
+    @extents: Array[BlockExtent]
+  )
+  end
+end
+
+def parse_long_ad(b: Slice[U8]) -> UdfLongAd
+  UdfLongAd.new(
+    binary.get_u32_le(b, 0) & 0x3FFFFFFF,
+    binary.get_u32_le(b, 4),
+    binary.get_u16_le(b, 8)
+  )
+end
+
+def decode_osta_compression(b: Slice[U8]) -> String
+  if b.len < 2
+    return ""
+  end
+  tag = b[0]
+  if tag == 8
+    out = Array[U8].new()
+    i: Usize = 1
+    while i < b.len
+      utf16.push_utf8_cp(out, b[i].to_u32)
+      i += 1
+    end
+    return out.as_slice.to_string
+  elsif tag == 16
+    return utf16.decode_be(b.slice(1, b.len))
+  end
+  end_len = b.len
+  while end_len > 0 and b[end_len - 1] == 0
+    end_len -= 1
+  end
+  b.slice(0, end_len).to_string
+end
+
+def decode_osta_dstring(b: Slice[U8]) -> String
+  if b.len < 2
+    return ""
+  end
+  n = b[b.len - 1].to_usize
+  if n == 0 or n >= b.len
+    return ""
+  end
+  str.trim(decode_osta_compression(b.slice(0, n)))
+end
+
+class UdfContext
+  dev: BlockDev
+  total_size: I64
+  block_size: U32
+  part_start: U64
+  part_length: U64
+  fs_obj: ImageFs
+
+  def initialize(@dev: BlockDev, @total_size: I64, @block_size: U32, @part_start: U64, @part_length: U64, @fs_obj: ImageFs)
+  end
+
+  def part_byte_offset(lbn: U32) -> I64
+    (@part_start + lbn.to_u64).to_i64 * @block_size.to_i64
+  end
+
+  def parse_short_ads(ad_data: Slice[U8], depth: I32) -> Result[Array[BlockExtent], String]
+    if depth > 64
+      return Result[Array[BlockExtent], String].err("UDF allocation extent recursion limit exceeded")
+    end
+    out = Array[BlockExtent].new()
+    pos: Usize = 0
+    while pos + 8 <= ad_data.len
+      raw_len = binary.get_u32_le(ad_data, pos)
+      lbn = binary.get_u32_le(ad_data, pos + 4)
+      ext_len = raw_len & 0x3FFFFFFF
+      ext_type = raw_len >> 30
+      if ext_len == 0
+        break
+      end
+      if ext_type == 0
+        out.push(BlockExtent.new(self.part_byte_offset(lbn), ext_len.to_i64))
+      elsif ext_type == 3
+        max_ext: U32 = 4194304
+        if ext_len > max_ext
+          return Result[Array[BlockExtent], String].err("UDF allocation extent too large: #{ext_len}")
+        end
+        next_buf = Heap.alloc_slice[U8](ext_len.to_usize)
+        defer Heap.free_slice(next_buf)
+        _ = @dev.read_exact_at(next_buf, self.part_byte_offset(lbn))?
+        if next_buf.len >= 24 and binary.get_u16_le(next_buf, 0) == 258
+          next_len = binary.get_u32_le(next_buf, 20)
+          if 24 + next_len.to_u64 <= next_buf.len.to_u64
+            more = self.parse_short_ads(next_buf.slice(24, 24 + next_len.to_usize), depth + 1)?
+            mi: Usize = 0
+            while mi < more.len
+              out.push(more[mi])
+              mi += 1
+            end
+          end
+        end
+      end
+      pos += 8
+    end
+    Result[Array[BlockExtent], String].ok(out)
+  end
+
+  def parse_long_ads(ad_data: Slice[U8], depth: I32) -> Result[Array[BlockExtent], String]
+    if depth > 64
+      return Result[Array[BlockExtent], String].err("UDF long allocation extent recursion limit exceeded")
+    end
+    out = Array[BlockExtent].new()
+    pos: Usize = 0
+    while pos + 16 <= ad_data.len
+      raw_len = binary.get_u32_le(ad_data, pos)
+      lbn = binary.get_u32_le(ad_data, pos + 4)
+      ext_len = raw_len & 0x3FFFFFFF
+      ext_type = raw_len >> 30
+      if ext_len == 0
+        break
+      end
+      if ext_type == 0
+        out.push(BlockExtent.new(self.part_byte_offset(lbn), ext_len.to_i64))
+      elsif ext_type == 3
+        max_ext: U32 = 4194304
+        if ext_len > max_ext
+          return Result[Array[BlockExtent], String].err("UDF long allocation extent too large: #{ext_len}")
+        end
+        next_buf = Heap.alloc_slice[U8](ext_len.to_usize)
+        defer Heap.free_slice(next_buf)
+        _ = @dev.read_exact_at(next_buf, self.part_byte_offset(lbn))?
+        if next_buf.len >= 24 and binary.get_u16_le(next_buf, 0) == 258
+          next_len = binary.get_u32_le(next_buf, 20)
+          if 24 + next_len.to_u64 <= next_buf.len.to_u64
+            more = self.parse_long_ads(next_buf.slice(24, 24 + next_len.to_usize), depth + 1)?
+            mi: Usize = 0
+            while mi < more.len
+              out.push(more[mi])
+              mi += 1
+            end
+          end
+        end
+      end
+      pos += 16
+    end
+    Result[Array[BlockExtent], String].ok(out)
+  end
+
+  def read_file_entry(icb: UdfLongAd) -> Result[UdfFileEntryInfo, String]
+    buf = Heap.alloc_slice[U8](@block_size.to_usize)
+    defer Heap.free_slice(buf)
+    _ = @dev.read_exact_at(buf, self.part_byte_offset(icb.lbn))?
+    tag_id = binary.get_u16_le(buf, 0)
+
+    file_type: U8 = 0
+    icb_flags: U16 = 0
+    info_len: U64 = 0
+    ea_len: U32 = 0
+    ad_len: U32 = 0
+    ad_off: U32 = 0
+
+    if tag_id == 261
+      file_type = buf[27]
+      icb_flags = binary.get_u16_le(buf, 34)
+      info_len = binary.get_u64_le(buf, 56)
+      ea_len = binary.get_u32_le(buf, 168)
+      ad_len = binary.get_u32_le(buf, 172)
+      ad_off = 176 + ea_len
+    elsif tag_id == 266
+      file_type = buf[27]
+      icb_flags = binary.get_u16_le(buf, 34)
+      info_len = binary.get_u64_le(buf, 56)
+      ea_len = binary.get_u32_le(buf, 208)
+      ad_len = binary.get_u32_le(buf, 212)
+      ad_off = 216 + ea_len
+    else
+      return Result[UdfFileEntryInfo, String].err("unexpected UDF file entry tag #{tag_id}")
+    end
+
+    is_dir = (file_type == 4)
+    if ad_off.to_u64 + ad_len.to_u64 > buf.len.to_u64
+      return Result[UdfFileEntryInfo, String].err("UDF allocation descriptors exceed block size")
+    end
+    ad_data = buf.slice(ad_off.to_usize, (ad_off + ad_len).to_usize)
+    ad_type = icb_flags & 0x0007
+
+    if ad_type == 3
+      cp = Array[U8].new()
+      lim = ad_data.len
+      if lim.to_u64 > info_len
+        lim = info_len.to_usize
+      end
+      i: Usize = 0
+      while i < lim
+        cp.push(ad_data[i])
+        i += 1
+      end
+      return Result[UdfFileEntryInfo, String].ok(UdfFileEntryInfo.new(is_dir, info_len, true, cp, Array[BlockExtent].new()))
+    elsif ad_type == 0
+      exts = self.parse_short_ads(ad_data, 0)?
+      return Result[UdfFileEntryInfo, String].ok(UdfFileEntryInfo.new(is_dir, info_len, false, Array[U8].new(), exts))
+    elsif ad_type == 1
+      exts = self.parse_long_ads(ad_data, 0)?
+      return Result[UdfFileEntryInfo, String].ok(UdfFileEntryInfo.new(is_dir, info_len, false, Array[U8].new(), exts))
+    end
+    Result[UdfFileEntryInfo, String].err("unsupported UDF AD type #{ad_type}")
+  end
+
+  def walk_dir(icb: UdfLongAd, prefix: String, depth: I32) -> Result[Bool, String]
+    if depth > 64
+      return Result[Bool, String].err("UDF directory depth limit exceeded")
+    end
+    fe = self.read_file_entry(icb)?
+    if !fe.is_dir
+      return Result[Bool, String].ok(true)
+    end
+
+    dir_buf = Array[U8].new()
+    if fe.has_inline
+      dir_buf = fe.inline_data
+    else
+      max_dir: U64 = 67108864
+      if fe.info_len > max_dir
+        return Result[Bool, String].err("UDF directory '#{prefix}' exceeds size limit (#{fe.info_len} bytes)")
+      end
+      tmp = Heap.alloc_slice[U8](fe.info_len.to_usize)
+      defer Heap.free_slice(tmp)
+      edev = block.from_extents(@dev, fe.extents, fe.info_len.to_i64)
+      _ = edev.read_exact_at(tmp, 0)?
+      i: Usize = 0
+      while i < tmp.len
+        dir_buf.push(tmp[i])
+        i += 1
+      end
+    end
+
+    dir_bytes = dir_buf.as_slice
+    pos: Usize = 0
+    while pos + 38 <= dir_bytes.len
+      tag_id = binary.get_u16_le(dir_bytes, pos)
+      if tag_id != 257
+        break
+      end
+      chars = dir_bytes[pos + 18]
+      name_len = dir_bytes[pos + 19].to_usize
+      child_icb = parse_long_ad(dir_bytes.slice(pos + 20, pos + 36))
+      imp_len = binary.get_u16_le(dir_bytes, pos + 36).to_usize
+
+      name_start = pos + 38 + imp_len
+      name_end = name_start + name_len
+      if name_end > dir_bytes.len
+        break
+      end
+      rec_len = 38 + imp_len + name_len
+      rem = rec_len & 3
+      if rem != 0
+        rec_len += 4 - rem
+      end
+      pos += rec_len
+
+      # Bit 2 = deleted, Bit 3 = parent directory entry ("..").
+      if (chars & 0x04) != 0 or (chars & 0x08) != 0 or name_len == 0
+        next
+      end
+
+      name = decode_osta_compression(dir_bytes.slice(name_start, name_end))
+      if name.len == 0 or name == "." or name == ".."
+        next
+      end
+
+      rel = name
+      if prefix.len > 0
+        rel = "#{prefix}/#{name}"
+      end
+
+      cfe = self.read_file_entry(child_icb)?
+      ent = ImageEntry.new(rel, cfe.info_len, cfe.is_dir)
+      @fs_obj.add_node(ImageNode.new(ent, cfe.has_inline, cfe.inline_data, cfe.extents))
+
+      if cfe.is_dir
+        _ = self.walk_dir(child_icb, rel, depth + 1)?
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+end
+
+def open_udf(dev: BlockDev, total_size: I64) -> Result[ImageFs, String]
+  if total_size < 257 * udf_sector_size
+    return Result[ImageFs, String].err("not a valid UDF 1.02 image")
+  end
+
+  avdp = Heap.alloc_slice[U8](2048)
+  defer Heap.free_slice(avdp)
+  _ = dev.read_exact_at(avdp, 256 * udf_sector_size)?
+  if binary.get_u16_le(avdp, 0) != 2
+    return Result[ImageFs, String].err("not a valid UDF 1.02 image")
+  end
+
+  mvds_len = binary.get_u32_le(avdp, 16)
+  mvds_loc = binary.get_u32_le(avdp, 20)
+  if mvds_len < 2048 or mvds_loc == 0
+    return Result[ImageFs, String].err("not a valid UDF 1.02 image")
+  end
+
+  block_size: U32 = 2048
+  part_start: U64 = 0
+  part_length: U64 = 0
+  vol_label = ""
+  fsd_ad = UdfLongAd.new(0, 0, 0)
+  have_part = false
+  have_lvd = false
+
+  sec_count = mvds_len / 2048
+  if sec_count > 128
+    sec_count = 128
+  end
+  buf = Heap.alloc_slice[U8](2048)
+  defer Heap.free_slice(buf)
+  i: U32 = 0
+  while i < sec_count
+    off = (mvds_loc + i).to_i64 * udf_sector_size
+    if off + udf_sector_size > total_size
+      break
+    end
+    r_res = dev.read_exact_at(buf, off)
+    match r_res
+    when .ok(_)
+    when .err(_)
+      break
+    end
+    tag_id = binary.get_u16_le(buf, 0)
+    if tag_id == 8
+      break
+    end
+    if tag_id == 5
+      part_start = binary.get_u32_le(buf, 188).to_u64
+      part_length = binary.get_u32_le(buf, 192).to_u64
+      have_part = true
+    elsif tag_id == 6
+      vol_label = decode_osta_dstring(buf.slice(84, 212))
+      bs = binary.get_u32_le(buf, 212)
+      if bs >= 512 and bs <= 8192
+        block_size = bs
+      end
+      fsd_ad = parse_long_ad(buf.slice(248, 264))
+      have_lvd = true
+    end
+    i += 1
+  end
+
+  if !have_part or !have_lvd or fsd_ad.length == 0
+    return Result[ImageFs, String].err("not a valid UDF 1.02 image")
+  end
+
+  fs_obj = ImageFs.new("UDF 1.02", vol_label, dev)
+  ctx = UdfContext.new(dev, total_size, block_size, part_start, part_length, fs_obj)
+
+  fsd_buf = Heap.alloc_slice[U8](block_size.to_usize)
+  defer Heap.free_slice(fsd_buf)
+  _ = dev.read_exact_at(fsd_buf, ctx.part_byte_offset(fsd_ad.lbn))?
+  if binary.get_u16_le(fsd_buf, 0) != 256
+    return Result[ImageFs, String].err("not a valid UDF 1.02 image")
+  end
+  root_icb = parse_long_ad(fsd_buf.slice(400, 416))
+
+  _ = ctx.walk_dir(root_icb, "", 0)?
+  Result[ImageFs, String].ok(fs_obj)
+end

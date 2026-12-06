@@ -1,0 +1,1130 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H FAT32 formatter and streaming VFAT long-filename writer.
+
+import "std/result"
+import "std/binary" as binary
+import "std/utf16" as utf16
+import "std/rand" as rand
+import "std/time" as time
+import "std/str" as str
+import "std/map"
+import "std/io"
+import "src/io/block" as block
+import "src/fs/gpt" as gpt
+import "src/wim/split" as wim
+
+const fat32_eoc: U32 = 0x0FFFFFFF
+const fat32_free: U32 = 0x00000000
+const fat32_attr_ro: U8 = 0x01
+const fat32_attr_vol_id: U8 = 0x08
+const fat32_attr_dir: U8 = 0x10
+const fat32_attr_arch: U8 = 0x20
+const fat32_attr_lfn: U8 = 0x0F
+
+struct DosStamp
+  date: U16
+  time: U16
+end
+
+struct FatGeometry
+  fat_sectors: U32
+  total_clusters: U32
+end
+
+struct SfnResult
+  sfn: StaticArray[U8, 11]
+  needs_lfn: Bool
+end
+
+def dos_date_time_from_dt(dt: DateTime) -> DosStamp
+  y = dt.year
+  if y < 1980
+    y = 1980
+  end
+  if y > 2107
+    y = 2107
+  end
+  d_date: U16 = (((y - 1980) << 9) | (dt.month << 5) | dt.day).to_u16
+  d_time: U16 = ((dt.hour << 11) | (dt.minute << 5) | (dt.second / 2)).to_u16
+  DosStamp.new(d_date, d_time)
+end
+
+def dos_date_time_now() -> DosStamp
+  dos_date_time_from_dt(time.now_utc())
+end
+
+def choose_sectors_per_cluster(part_size: U64) -> U32
+  gib: U64 = 1073741824
+  if part_size <= 272629760
+    return 1
+  elsif part_size <= 8 * gib
+    return 8
+  elsif part_size <= 16 * gib
+    return 16
+  elsif part_size <= 32 * gib
+    return 32
+  elsif part_size <= 128 * gib
+    return 64
+  end
+  128
+end
+
+def compute_fat32_geometry(
+  total_sectors: U32,
+  reserved: U32,
+  num_fats: U32,
+  sec_per_clus: U32,
+  sector_size: U32
+) -> FatGeometry
+  tmp1: U64 = (total_sectors - reserved).to_u64
+  tmp2: U64 = (256 * sec_per_clus.to_u64 + num_fats.to_u64) / 2
+  fat_secs: U32 = ((tmp1 + tmp2 - 1) / tmp2).to_u32
+  total_clus: U32 = 0
+  iter: I32 = 0
+  while iter < 4
+    data_secs = total_sectors.to_u64 - reserved.to_u64 - num_fats.to_u64 * fat_secs.to_u64
+    total_clus = (data_secs / sec_per_clus.to_u64).to_u32
+    needed_bytes = (total_clus.to_u64 + 2) * 4
+    needed_secs = ((needed_bytes + sector_size.to_u64 - 1) / sector_size.to_u64).to_u32
+    if needed_secs == fat_secs
+      break
+    end
+    fat_secs = needed_secs
+    iter += 1
+  end
+  data_secs = total_sectors.to_u64 - reserved.to_u64 - num_fats.to_u64 * fat_secs.to_u64
+  total_clus = (data_secs / sec_per_clus.to_u64).to_u32
+  FatGeometry.new(fat_secs, total_clus)
+end
+
+def sanitize_volume_label(s: String) -> String
+  up = str.to_upper(str.trim(s))
+  out = ByteBuf.new()
+  i: Usize = 0
+  while i < up.len and out.len() < 11
+    c = up[i]
+    ok = (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 32
+    if ok
+      out.write_byte(c)
+    end
+    i += 1
+  end
+  res = str.trim(out.to_string())
+  if res.len == 0
+    return "CINDERBOOT"
+  end
+  res
+end
+
+def pad11(s: String) -> StaticArray[U8, 11]
+  out = StaticArray[U8, 11].zero()
+  i: Usize = 0
+  while i < 11
+    if i < s.len
+      out[i] = s[i]
+    else
+      out[i] = 32
+    end
+    i += 1
+  end
+  out
+end
+
+def clean_fat_path(p: String) -> String
+  # Normalize backslashes to forward slashes and resolve '.' / '..' segments.
+  segs = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i <= p.len
+    at_sep = (i == p.len) or p[i] == 47 or p[i] == 92
+    if at_sep
+      if i > start
+        seg = p.slice(start, i).to_string
+        if seg == "."
+          # skip
+        elsif seg == ".."
+          if segs.len > 0
+            _ = segs.pop()
+          end
+        else
+          segs.push(seg)
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  if segs.len == 0
+    return ""
+  end
+  out = ByteBuf.new()
+  si: Usize = 0
+  while si < segs.len
+    if si > 0
+      out.write_byte(47)
+    end
+    out.write_str(segs[si])
+    si += 1
+  end
+  out.to_string()
+end
+
+def is_valid_sfn_char(c: U8) -> Bool
+  if (c >= 65 and c <= 90) or (c >= 48 and c <= 57)
+    return true
+  end
+  if c == 36 or c == 37 or c == 39 or c == 45 or c == 95 or c == 64 or c == 126 or c == 96 or c == 33 or c == 40 or c == 41 or c == 123 or c == 125 or c == 94 or c == 35 or c == 38
+    return true
+  end
+  false
+end
+
+def split_base_ext(name: String) -> Array[String]
+  start: Usize = 0
+  while start < name.len and name[start] == 46
+    start += 1
+  end
+  trimmed = name.slice(start, name.len).to_string
+  dot: I64 = -1
+  i: Usize = 0
+  while i < trimmed.len
+    if trimmed[i] == 46
+      dot = i.to_i64
+    end
+    i += 1
+  end
+  out = Array[String].new()
+  if dot >= 0
+    out.push(trimmed.slice(0, dot.to_usize).to_string)
+    out.push(trimmed.slice(dot.to_usize + 1, trimmed.len).to_string)
+  else
+    out.push(trimmed)
+    out.push("")
+  end
+  out
+end
+
+def is_pure_83(name: String) -> Bool
+  if name.len == 0 or name[0] == 46 or name[name.len - 1] == 46
+    return false
+  end
+  dots: I32 = 0
+  i: Usize = 0
+  while i < name.len
+    c = name[i]
+    if c == 46
+      dots += 1
+      if dots > 1
+        return false
+      end
+    else
+      if c > 127 or (c >= 97 and c <= 122) or !is_valid_sfn_char(c)
+        return false
+      end
+    end
+    i += 1
+  end
+  parts = split_base_ext(name)
+  base = parts[0]
+  ext = parts[1]
+  base.len > 0 and base.len <= 8 and ext.len <= 3
+end
+
+def filter_sfn_chars(s: String) -> String
+  out = ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    if is_valid_sfn_char(s[i])
+      out.write_byte(s[i])
+    end
+    i += 1
+  end
+  out.to_string()
+end
+
+def sfn_to_key(sfn: StaticArray[U8, 11]) -> String
+  sfn.as_slice.to_string
+end
+
+def make_unique_sfn(name: String, used: StrIntMap) -> SfnResult
+  out = StaticArray[U8, 11].zero()
+  i: Usize = 0
+  while i < 11
+    out[i] = 32
+    i += 1
+  end
+
+  upper = str.to_upper(name)
+  if is_pure_83(name)
+    parts = split_base_ext(upper)
+    base = parts[0]
+    ext = parts[1]
+    k: Usize = 0
+    while k < base.len and k < 8
+      out[k] = base[k]
+      k += 1
+    end
+    k = 0
+    while k < ext.len and k < 3
+      out[8 + k] = ext[k]
+      k += 1
+    end
+    if !used.has(sfn_to_key(out))
+      return SfnResult.new(out, false)
+    end
+  end
+
+  parts = split_base_ext(upper)
+  base = filter_sfn_chars(parts[0])
+  ext = filter_sfn_chars(parts[1])
+  if ext.len > 3
+    ext = ext.slice(0, 3).to_string
+  end
+  if base.len == 0
+    base = "FILE"
+  end
+
+  n: I32 = 1
+  while n < 999999
+    tail = "~#{n}"
+    max_base = 8 - tail.len
+    b = base
+    if b.len > max_base
+      b = b.slice(0, max_base).to_string
+    end
+    i = 0
+    while i < 11
+      out[i] = 32
+      i += 1
+    end
+    comb = "#{b}#{tail}"
+    k: Usize = 0
+    while k < comb.len and k < 8
+      out[k] = comb[k]
+      k += 1
+    end
+    k = 0
+    while k < ext.len and k < 3
+      out[8 + k] = ext[k]
+      k += 1
+    end
+    if !used.has(sfn_to_key(out))
+      return SfnResult.new(out, true)
+    end
+    n += 1
+  end
+  SfnResult.new(out, true)
+end
+
+@[nogc]
+def sfn_checksum(sfn: StaticArray[U8, 11]) -> U8
+  sum: U8 = 0
+  i: Usize = 0
+  while i < 11
+    sum = (((sum & 1) << 7) + (sum >> 1) + sfn[i]) & 0xFF
+    i += 1
+  end
+  sum
+end
+
+def build_lfn_entries(name: String, checksum: U8) -> Array[StaticArray[U8, 32]]
+  u16 = utf16.encode_units(name, false)
+  num_entries = (u16.len + 12) / 13
+  if num_entries == 0
+    num_entries = 1
+  end
+  out = Array[StaticArray[U8, 32]].new()
+  # LFN records are stored on disk in reverse sequence order (last chunk first).
+  seq = num_entries
+  while seq >= 1
+    rec = StaticArray[U8, 32].zero()
+    ord = seq.to_u8
+    if seq == num_entries
+      ord = ord | 0x40
+    end
+    rec[0] = ord
+    rec[11] = fat32_attr_lfn
+    rec[13] = checksum
+
+    start = (seq - 1) * 13
+    chars = StaticArray[U16, 13].zero()
+    j: Usize = 0
+    while j < 13
+      idx = start + j
+      if idx < u16.len
+        chars[j] = u16[idx]
+      elsif idx == u16.len
+        chars[j] = 0x0000
+      else
+        chars[j] = 0xFFFF
+      end
+      j += 1
+    end
+
+    j = 0
+    while j < 5
+      binary.put_u16_le(rec.as_slice, 1 + j * 2, chars[j])
+      j += 1
+    end
+    j = 0
+    while j < 6
+      binary.put_u16_le(rec.as_slice, 14 + j * 2, chars[5 + j])
+      j += 1
+    end
+    j = 0
+    while j < 2
+      binary.put_u16_le(rec.as_slice, 28 + j * 2, chars[11 + j])
+      j += 1
+    end
+
+    out.push(rec)
+    seq -= 1
+  end
+  out
+end
+
+def write_dot_entry(dst: Slice[U8], name: String, clus: U32, stamp: DosStamp) -> Void
+  p = pad11(name)
+  i: Usize = 0
+  while i < 11
+    dst[i] = p[i]
+    i += 1
+  end
+  dst[11] = fat32_attr_dir
+  binary.put_u16_le(dst, 14, stamp.time)
+  binary.put_u16_le(dst, 16, stamp.date)
+  binary.put_u16_le(dst, 18, stamp.date)
+  binary.put_u16_le(dst, 20, ((clus >> 16) & 0xFFFF).to_u16)
+  binary.put_u16_le(dst, 22, stamp.time)
+  binary.put_u16_le(dst, 24, stamp.date)
+  binary.put_u16_le(dst, 26, (clus & 0xFFFF).to_u16)
+end
+
+class FatDirState
+  clusters: Array[U32]
+  data: Array[U8]
+  used_entries: Usize
+  used_sfns: StrIntMap
+  dirty: Bool
+
+  def initialize(first_clus: U32, cluster_bytes: Usize)
+    @clusters = Array[U32].new()
+    @clusters.push(first_clus)
+    @data = Array[U8].new()
+    i: Usize = 0
+    while i < cluster_bytes
+      @data.push(0)
+      i += 1
+    end
+    @used_entries = 0
+    @used_sfns = StrIntMap.new()
+    @dirty = true
+  end
+
+  def append_empty_cluster(clus: U32, cluster_bytes: Usize) -> Void
+    @clusters.push(clus)
+    i: Usize = 0
+    while i < cluster_bytes
+      @data.push(0)
+      i += 1
+    end
+  end
+end
+
+class Fat32FileWriter
+  fw: Fat32Writer
+  parent_dir: FatDirState
+  file_name: String
+  expected_size: U64
+  written_total: U64
+  chain: Array[U32]
+  chain_idx: Usize
+  buf: Slice[U8]
+  buf_cap_clus: Usize
+  buf_filled: Usize
+  finished: Bool
+
+  def initialize(
+    @fw: Fat32Writer,
+    @parent_dir: FatDirState,
+    @file_name: String,
+    @expected_size: U64,
+    @chain: Array[U32]
+  )
+    @written_total = 0
+    @chain_idx = 0
+    cb = @fw.cluster_bytes.to_usize
+    one_mib: Usize = 1048576
+    bc = one_mib / cb
+    if bc == 0
+      bc = 1
+    end
+    @buf_cap_clus = bc
+    @buf = Heap.alloc_slice[U8](bc * cb)
+    @buf_filled = 0
+    @finished = false
+  end
+
+  def flush_full_clusters(pad_tail: Bool) -> Result[Bool, String]
+    if @buf_filled == 0
+      return Result[Bool, String].ok(true)
+    end
+    cb = @fw.cluster_bytes.to_usize
+    bytes_to_flush = @buf_filled
+    if pad_tail
+      rem = bytes_to_flush % cb
+      if rem != 0
+        pad = cb - rem
+        pi: Usize = 0
+        while pi < pad
+          @buf[bytes_to_flush + pi] = 0
+          pi += 1
+        end
+        bytes_to_flush += pad
+      end
+    else
+      bytes_to_flush = (bytes_to_flush / cb) * cb
+      if bytes_to_flush == 0
+        return Result[Bool, String].ok(true)
+      end
+    end
+
+    clus_to_write = bytes_to_flush / cb
+    buf_off: Usize = 0
+    while clus_to_write > 0
+      if @chain_idx >= @chain.len
+        return Result[Bool, String].err("FAT32 write exceeded allocated cluster chain for '#{@file_name}'")
+      end
+      # Coalesce contiguous clusters into one sequential write.
+      run_len: Usize = 1
+      while run_len < clus_to_write and @chain_idx + run_len < @chain.len and @chain[@chain_idx + run_len] == @chain[@chain_idx + run_len - 1] + 1
+        run_len += 1
+      end
+      run_bytes = run_len * cb
+      off = @fw.cluster_offset(@chain[@chain_idx])
+      _ = gpt.write_at_retry(@fw.dev, off, @buf.slice(buf_off, buf_off + run_bytes))?
+      @chain_idx += run_len
+      buf_off += run_bytes
+      clus_to_write -= run_len
+    end
+
+    if !pad_tail
+      leftover = @buf_filled - bytes_to_flush
+      i: Usize = 0
+      while i < leftover
+        @buf[i] = @buf[bytes_to_flush + i]
+        i += 1
+      end
+      @buf_filled = leftover
+    else
+      @buf_filled = 0
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def write(data: Slice[U8]) -> Result[Usize, String]
+    if @finished
+      return Result[Usize, String].err("Fat32FileWriter already finished")
+    end
+    if data.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    if @written_total + data.len.to_u64 > @expected_size
+      return Result[Usize, String].err("FAT32 write exceeds declared size for '#{@file_name}'")
+    end
+
+    pos: Usize = 0
+    while pos < data.len
+      space = @buf.len - @buf_filled
+      if space == 0
+        _ = self.flush_full_clusters(false)?
+        space = @buf.len - @buf_filled
+      end
+      take = data.len - pos
+      if take > space
+        take = space
+      end
+      i: Usize = 0
+      while i < take
+        @buf[@buf_filled + i] = data[pos + i]
+        i += 1
+      end
+      @buf_filled += take
+      pos += take
+      @written_total += take.to_u64
+      if @buf_filled == @buf.len
+        _ = self.flush_full_clusters(false)?
+      end
+    end
+    Result[Usize, String].ok(data.len)
+  end
+
+  def finish() -> Result[Bool, String]
+    if @finished
+      return Result[Bool, String].ok(true)
+    end
+    @finished = true
+    defer Heap.free_slice(@buf)
+    if @written_total != @expected_size
+      return Result[Bool, String].err("short write for '#{@file_name}': wrote #{@written_total}, expected #{@expected_size}")
+    end
+    _ = self.flush_full_clusters(true)?
+    first_clus: U32 = 0
+    if @chain.len > 0
+      first_clus = @chain[0]
+    end
+    @fw.add_dir_entry(@parent_dir, @file_name, fat32_attr_arch, first_clus, @expected_size.to_u32)
+  end
+
+  def abort() -> Void
+    if !@finished
+      @finished = true
+      Heap.free_slice(@buf)
+    end
+  end
+end
+
+class Fat32Writer
+  dev: BlockDev
+  part_offset: I64
+  part_size: U64
+  sector_size: U32
+  sec_per_clus: U32
+  reserved_sectors: U32
+  num_fats: U32
+  fat_sectors: U32
+  total_sectors: U32
+  total_clusters: U32
+  data_start_lba: U64
+  cluster_bytes: U32
+  volume_label: String
+  volume_serial: U32
+
+  fat: Slice[U32]
+  next_free_clus: U32
+  free_clus_count: U32
+  closed: Bool
+
+  # Optional deterministic timestamp override for reproducible parity tests.
+  fixed_stamp: DosStamp?
+
+  dirs: Array[FatDirState]
+  dir_map: StrIntMap
+
+  def initialize(
+    @dev: BlockDev,
+    @part_offset: I64,
+    @part_size: U64,
+    @sector_size: U32,
+    @sec_per_clus: U32,
+    @reserved_sectors: U32,
+    @num_fats: U32,
+    @fat_sectors: U32,
+    @total_sectors: U32,
+    @total_clusters: U32,
+    @volume_label: String,
+    @volume_serial: U32
+  )
+    @data_start_lba = @reserved_sectors.to_u64 + @num_fats.to_u64 * @fat_sectors.to_u64
+    @cluster_bytes = @sec_per_clus * @sector_size
+    @fat = Heap.alloc_slice[U32](@total_clusters.to_usize + 2)
+    @fat[0] = 0x0FFFFFF8
+    @fat[1] = 0x0FFFFFFF
+    @fat[2] = fat32_eoc
+    @next_free_clus = 3
+    @free_clus_count = @total_clusters - 1
+    @closed = false
+    @fixed_stamp = nil
+    @dirs = Array[FatDirState].new()
+    @dir_map = StrIntMap.new()
+  end
+
+  def current_stamp() -> DosStamp
+    fs_ov = @fixed_stamp
+    if fs_ov != nil
+      return fs_ov
+    end
+    dos_date_time_now()
+  end
+
+  def volume_serial_string() -> String
+    digits = "0123456789ABCDEF"
+    hi = (@volume_serial >> 16) & 0xFFFF
+    lo = @volume_serial & 0xFFFF
+    out = ByteBuf.new()
+    out.write_byte(digits[((hi >> 12) & 0xF).to_usize])
+    out.write_byte(digits[((hi >> 8) & 0xF).to_usize])
+    out.write_byte(digits[((hi >> 4) & 0xF).to_usize])
+    out.write_byte(digits[(hi & 0xF).to_usize])
+    out.write_byte(45)
+    out.write_byte(digits[((lo >> 12) & 0xF).to_usize])
+    out.write_byte(digits[((lo >> 8) & 0xF).to_usize])
+    out.write_byte(digits[((lo >> 4) & 0xF).to_usize])
+    out.write_byte(digits[(lo & 0xF).to_usize])
+    out.to_string()
+  end
+
+  def cluster_offset(clus: U32) -> I64
+    lba = @data_start_lba + (clus.to_u64 - 2) * @sec_per_clus.to_u64
+    @part_offset + lba.to_i64 * @sector_size.to_i64
+  end
+
+  def alloc_cluster() -> Result[U32, String]
+    if @free_clus_count == 0 or @next_free_clus.to_usize >= @fat.len
+      return Result[U32, String].err("FAT32 volume out of free space")
+    end
+    c = @next_free_clus
+    @fat[c.to_usize] = fat32_eoc
+    @next_free_clus += 1
+    @free_clus_count -= 1
+    Result[U32, String].ok(c)
+  end
+
+  def alloc_chain(count: U32) -> Result[Array[U32], String]
+    chain = Array[U32].new()
+    if count == 0
+      return Result[Array[U32], String].ok(chain)
+    end
+    if count > @free_clus_count
+      return Result[Array[U32], String].err("FAT32 volume out of space (need #{count} clusters, have #{@free_clus_count})")
+    end
+    i: U32 = 0
+    while i < count
+      c = @next_free_clus
+      @next_free_clus += 1
+      chain.push(c)
+      i += 1
+    end
+    i = 0
+    while i + 1 < count
+      @fat[chain[i.to_usize].to_usize] = chain[(i + 1).to_usize]
+      i += 1
+    end
+    @fat[chain[(count - 1).to_usize].to_usize] = fat32_eoc
+    @free_clus_count -= count
+    Result[Array[U32], String].ok(chain)
+  end
+
+  def add_dir_entry(dir: FatDirState, name: String, attr: U8, first_clus: U32, file_size: U32) -> Result[Bool, String]
+    sfn_res = make_unique_sfn(name, dir.used_sfns)
+    dir.used_sfns.set(sfn_to_key(sfn_res.sfn), 1)
+
+    records = Array[StaticArray[U8, 32]].new()
+    if sfn_res.needs_lfn
+      lfn_recs = build_lfn_entries(name, sfn_checksum(sfn_res.sfn))
+      li: Usize = 0
+      while li < lfn_recs.len
+        records.push(lfn_recs[li])
+        li += 1
+      end
+    end
+
+    short_rec = StaticArray[U8, 32].zero()
+    k: Usize = 0
+    while k < 11
+      short_rec[k] = sfn_res.sfn[k]
+      k += 1
+    end
+    short_rec[11] = attr
+    stamp = self.current_stamp()
+    binary.put_u16_le(short_rec.as_slice, 14, stamp.time)
+    binary.put_u16_le(short_rec.as_slice, 16, stamp.date)
+    binary.put_u16_le(short_rec.as_slice, 18, stamp.date)
+    binary.put_u16_le(short_rec.as_slice, 20, ((first_clus >> 16) & 0xFFFF).to_u16)
+    binary.put_u16_le(short_rec.as_slice, 22, stamp.time)
+    binary.put_u16_le(short_rec.as_slice, 24, stamp.date)
+    binary.put_u16_le(short_rec.as_slice, 26, (first_clus & 0xFFFF).to_u16)
+    binary.put_u32_le(short_rec.as_slice, 28, file_size)
+    records.push(short_rec)
+
+    entries_per_clus = @cluster_bytes.to_usize / 32
+    while dir.used_entries + records.len > dir.clusters.len * entries_per_clus
+      new_clus = self.alloc_cluster()?
+      last = dir.clusters[dir.clusters.len - 1]
+      @fat[last.to_usize] = new_clus
+      dir.append_empty_cluster(new_clus, @cluster_bytes.to_usize)
+    end
+
+    ri: Usize = 0
+    while ri < records.len
+      rec = records[ri]
+      off = dir.used_entries * 32
+      bi: Usize = 0
+      while bi < 32
+        dir.data[off + bi] = rec[bi]
+        bi += 1
+      end
+      dir.used_entries += 1
+      ri += 1
+    end
+    dir.dirty = true
+    Result[Bool, String].ok(true)
+  end
+
+  def mkdir_all(rel_path: String) -> Result[Bool, String]
+    clean = clean_fat_path(rel_path)
+    if clean.len == 0
+      return Result[Bool, String].ok(true)
+    end
+    if @dir_map.has(str.to_lower(clean))
+      return Result[Bool, String].ok(true)
+    end
+
+    parts = str.split(clean, '/')
+    cur_key = ""
+    pi: Usize = 0
+    while pi < parts.len
+      seg = parts[pi]
+      parent_key = cur_key
+      seg_key = str.to_lower(seg)
+      if cur_key.len == 0
+        cur_key = seg_key
+      else
+        cur_key = "#{cur_key}/#{seg_key}"
+      end
+      if @dir_map.has(cur_key)
+        pi += 1
+        next
+      end
+
+      pidx = @dir_map.get(parent_key)
+      if pidx == nil
+        return Result[Bool, String].err("missing parent FAT32 directory '#{parent_key}'")
+      end
+      parent_dir = @dirs[pidx.to_usize]
+      clus = self.alloc_cluster()?
+
+      new_dir = FatDirState.new(clus, @cluster_bytes.to_usize)
+      stamp = self.current_stamp()
+      parent_clus = parent_dir.clusters[0]
+      if parent_key.len == 0
+        parent_clus = 0
+      end
+      write_dot_entry(new_dir.data.as_slice.slice(0, 32), ".", clus, stamp)
+      write_dot_entry(new_dir.data.as_slice.slice(32, 64), "..", parent_clus, stamp)
+      new_dir.used_entries = 2
+
+      _ = self.add_dir_entry(parent_dir, seg, fat32_attr_dir, clus, 0)?
+      @dir_map.set(cur_key, @dirs.len.to_i64)
+      @dirs.push(new_dir)
+      pi += 1
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def begin_file(rel_path: String, size: U64) -> Result[Fat32FileWriter, String]
+    if size > 0xFFFFFFFF
+      return Result[Fat32FileWriter, String].err("file '#{rel_path}' exceeds FAT32 4 GiB limit (#{size} bytes)")
+    end
+    clean = clean_fat_path(rel_path)
+    if clean.len == 0
+      return Result[Fat32FileWriter, String].err("empty file path")
+    end
+
+    parent_path = ""
+    file_name = clean
+    last_slash: I64 = -1
+    i: Usize = 0
+    while i < clean.len
+      if clean[i] == 47
+        last_slash = i.to_i64
+      end
+      i += 1
+    end
+    if last_slash >= 0
+      parent_path = clean.slice(0, last_slash.to_usize).to_string
+      file_name = clean.slice(last_slash.to_usize + 1, clean.len).to_string
+    end
+    if parent_path.len > 0
+      _ = self.mkdir_all(parent_path)?
+    end
+    pidx = @dir_map.get(str.to_lower(parent_path))
+    if pidx == nil
+      return Result[Fat32FileWriter, String].err("missing parent directory '#{parent_path}'")
+    end
+    parent_dir = @dirs[pidx.to_usize]
+
+    chain = Array[U32].new()
+    if size > 0
+      cb64 = @cluster_bytes.to_u64
+      num_clus = ((size + cb64 - 1) / cb64).to_u32
+      chain = self.alloc_chain(num_clus)?
+    end
+
+    Result[Fat32FileWriter, String].ok(Fat32FileWriter.new(self, parent_dir, file_name, size, chain))
+  end
+
+  def write_bytes(rel_path: String, data: Slice[U8]) -> Result[Bool, String]
+    w = self.begin_file(rel_path, data.len.to_u64)?
+    res = w.write(data)
+    match res
+    when .ok(_)
+      w.finish()
+    when .err(e)
+      w.abort()
+      Result[Bool, String].err(e)
+    end
+  end
+
+  def write_from_block(rel_path: String, src: BlockDev, offset: I64, size: U64) -> Result[Bool, String]
+    w = self.begin_file(rel_path, size)?
+    buf = Heap.alloc_slice[U8](1024 * 1024)
+    defer Heap.free_slice(buf)
+    rem = size
+    pos = offset
+    while rem > 0
+      want = buf.len
+      if rem < want.to_u64
+        want = rem.to_usize
+      end
+      r_res = src.read_exact_at(buf.slice(0, want), pos)
+      match r_res
+      when .ok(_)
+      when .err(e)
+        w.abort()
+        return Result[Bool, String].err(e)
+      end
+      w_res = w.write(buf.slice(0, want))
+      match w_res
+      when .ok(_)
+      when .err(e)
+        w.abort()
+        return Result[Bool, String].err(e)
+      end
+      pos += want.to_i64
+      rem -= want.to_u64
+    end
+    w.finish()
+  end
+
+  def write_from_wim_part(rel_path: String, pr: WimPartReader) -> Result[Bool, String]
+    w = self.begin_file(rel_path, pr.exact_size())?
+    buf = Heap.alloc_slice[U8](1024 * 1024)
+    defer Heap.free_slice(buf)
+    while true
+      r_res = pr.read(buf)
+      match r_res
+      when .ok(n)
+        if n == 0
+          break
+        end
+        w_res = w.write(buf.slice(0, n))
+        match w_res
+        when .ok(_)
+        when .err(e)
+          w.abort()
+          return Result[Bool, String].err(e)
+        end
+      when .err(e)
+        w.abort()
+        return Result[Bool, String].err(e)
+      end
+    end
+    w.finish()
+  end
+
+  def build_boot_sector() -> Slice[U8]
+    b = Heap.alloc_slice[U8](@sector_size.to_usize)
+    b[0] = 0xEB
+    b[1] = 0x58
+    b[2] = 0x90
+    oem = "MSWIN4.1"
+    i: Usize = 0
+    while i < 8
+      b[3 + i] = oem[i]
+      i += 1
+    end
+    binary.put_u16_le(b, 11, @sector_size.to_u16)
+    b[13] = @sec_per_clus.to_u8
+    binary.put_u16_le(b, 14, @reserved_sectors.to_u16)
+    b[16] = @num_fats.to_u8
+    b[21] = 0xF8
+    binary.put_u16_le(b, 24, 63)
+    binary.put_u16_le(b, 26, 255)
+    binary.put_u32_le(b, 28, (@part_offset / @sector_size.to_i64).to_u32)
+    binary.put_u32_le(b, 32, @total_sectors)
+    binary.put_u32_le(b, 36, @fat_sectors)
+    binary.put_u32_le(b, 44, 2)
+    binary.put_u16_le(b, 48, 1)
+    binary.put_u16_le(b, 50, 6)
+    b[64] = 0x80
+    b[66] = 0x29
+    binary.put_u32_le(b, 67, @volume_serial)
+    lbl = pad11(@volume_label)
+    i = 0
+    while i < 11
+      b[71 + i] = lbl[i]
+      i += 1
+    end
+    fstype = "FAT32   "
+    i = 0
+    while i < 8
+      b[82 + i] = fstype[i]
+      i += 1
+    end
+    b[510] = 0x55
+    b[511] = 0xAA
+    b
+  end
+
+  def build_fsinfo_sector() -> Slice[U8]
+    b = Heap.alloc_slice[U8](@sector_size.to_usize)
+    binary.put_u32_le(b, 0, 0x41615252)
+    binary.put_u32_le(b, 484, 0x61417272)
+    binary.put_u32_le(b, 488, @free_clus_count)
+    binary.put_u32_le(b, 492, @next_free_clus)
+    binary.put_u32_le(b, 508, 0xAA550000)
+    b
+  end
+
+  def close() -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].ok(true)
+    end
+    @closed = true
+    defer Heap.free_slice(@fat)
+
+    # 1. Flush every modified directory cluster chain.
+    di: Usize = 0
+    while di < @dirs.len
+      d = @dirs[di]
+      if d.dirty
+        ci: Usize = 0
+        while ci < d.clusters.len
+          start = ci * @cluster_bytes.to_usize
+          stop = start + @cluster_bytes.to_usize
+          _ = gpt.write_at_retry(@dev, self.cluster_offset(d.clusters[ci]), d.data.as_slice.slice(start, stop))?
+          ci += 1
+        end
+        d.dirty = false
+      end
+      di += 1
+    end
+
+    # 2. Write FAT1 and FAT2.
+    fat_byte_len = @fat_sectors.to_usize * @sector_size.to_usize
+    fat_buf = Heap.alloc_slice[U8](fat_byte_len)
+    defer Heap.free_slice(fat_buf)
+    fi: Usize = 0
+    while fi < @fat.len and fi * 4 + 4 <= fat_byte_len
+      binary.put_u32_le(fat_buf, fi * 4, @fat[fi])
+      fi += 1
+    end
+    fat_idx: U32 = 0
+    while fat_idx < @num_fats
+      off = @part_offset + (@reserved_sectors + fat_idx * @fat_sectors).to_i64 * @sector_size.to_i64
+      _ = gpt.write_at_retry(@dev, off, fat_buf)?
+      fat_idx += 1
+    end
+
+    # 3. Write Boot Sector (0 and backup 6) and FSInfo (1 and backup 7).
+    boot = self.build_boot_sector()
+    defer Heap.free_slice(boot)
+    fsinfo = self.build_fsinfo_sector()
+    defer Heap.free_slice(fsinfo)
+    sec64 = @sector_size.to_i64
+    _ = gpt.write_at_retry(@dev, @part_offset, boot)?
+    _ = gpt.write_at_retry(@dev, @part_offset + sec64, fsinfo)?
+    _ = gpt.write_at_retry(@dev, @part_offset + 6 * sec64, boot)?
+    _ = gpt.write_at_retry(@dev, @part_offset + 7 * sec64, fsinfo)?
+    Result[Bool, String].ok(true)
+  end
+
+  def abort() -> Void
+    if !@closed
+      @closed = true
+      Heap.free_slice(@fat)
+    end
+  end
+end
+
+def format_fat32_with_opts(
+  dev: BlockDev,
+  part_offset: I64,
+  part_size: U64,
+  sector_size_in: U32,
+  volume_label: String,
+  volume_serial: U32,
+  fixed_stamp: DosStamp?
+) -> Result[Fat32Writer, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  if sector_size != 512
+    return Result[Fat32Writer, String].err("unsupported sector size for FAT32: #{sector_size}")
+  end
+  total_sectors64 = part_size / sector_size.to_u64
+  if total_sectors64 < 66600
+    return Result[Fat32Writer, String].err("partition too small for FAT32 (#{part_size / (1024 * 1024)} MiB; minimum ~34 MiB)")
+  end
+  if total_sectors64 > 0xFFFFFFFF
+    total_sectors64 = 0xFFFFFFFF
+  end
+
+  sec_per_clus = choose_sectors_per_cluster(part_size)
+  reserved_sectors: U32 = 32
+  num_fats: U32 = 2
+
+  geom = FatGeometry.new(0, 0)
+  while true
+    geom = compute_fat32_geometry(total_sectors64.to_u32, reserved_sectors, num_fats, sec_per_clus, sector_size)
+    if geom.total_clusters >= 65525 or sec_per_clus == 1
+      break
+    end
+    sec_per_clus = sec_per_clus / 2
+  end
+  if geom.total_clusters < 65525
+    return Result[Fat32Writer, String].err("cannot form valid FAT32 cluster count (#{geom.total_clusters} < 65525)")
+  end
+
+  lbl = sanitize_volume_label(volume_label)
+  fw = Fat32Writer.new(
+    dev, part_offset, part_size, sector_size, sec_per_clus, reserved_sectors, num_fats,
+    geom.fat_sectors, total_sectors64.to_u32, geom.total_clusters, lbl, volume_serial
+  )
+  fw.fixed_stamp = fixed_stamp
+
+  # Zero the reserved area (32 sectors) so stale signatures are cleared.
+  zero_res = Heap.alloc_slice[U8](reserved_sectors.to_usize * sector_size.to_usize)
+  defer Heap.free_slice(zero_res)
+  zres = gpt.write_at_retry(dev, part_offset, zero_res)
+  match zres
+  when .ok(_)
+  when .err(e)
+    fw.abort()
+    return Result[Fat32Writer, String].err("zero FAT32 reserved region: #{e}")
+  end
+
+  root = FatDirState.new(2, fw.cluster_bytes.to_usize)
+  if fw.volume_label.len > 0
+    p11 = pad11(fw.volume_label)
+    k: Usize = 0
+    while k < 11
+      root.data[k] = p11[k]
+      k += 1
+    end
+    root.data[11] = fat32_attr_vol_id
+    stamp = fw.current_stamp()
+    binary.put_u16_le(root.data.as_slice, 22, stamp.time)
+    binary.put_u16_le(root.data.as_slice, 24, stamp.date)
+    root.used_entries = 1
+  end
+  fw.dir_map.set("", 0)
+  fw.dirs.push(root)
+
+  Result[Fat32Writer, String].ok(fw)
+end
+
+def format_fat32(
+  dev: BlockDev,
+  part_offset: I64,
+  part_size: U64,
+  sector_size: U32,
+  volume_label: String
+) -> Result[Fat32Writer, String]
+  ser = StaticArray[U8, 4].zero()
+  _ = rand.fill_bytes(ser.as_slice)
+  serial = binary.get_u32_le(ser.as_slice, 0)
+  format_fat32_with_opts(dev, part_offset, part_size, sector_size, volume_label, serial, nil)
+end

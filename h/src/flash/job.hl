@@ -1,0 +1,518 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Flash job specifications, JSON IPC codecs, cancellation token, and progress sink.
+
+import "std/result"
+import "std/fs" as fs
+import "std/json" as json
+import "std/process" as process
+import "std/time" as time
+import "std/thread"
+import "std/str" as str
+import "src/device/types" as dtype
+import "src/unattend/unattend" as unattend
+
+@[nogc]
+def mode_auto() -> String
+  "auto"
+end
+
+@[nogc]
+def mode_raw() -> String
+  "raw"
+end
+
+@[nogc]
+def mode_windows_fat32() -> String
+  "windows-fat32"
+end
+
+@[nogc]
+def mode_iso_fat32() -> String
+  "iso-fat32"
+end
+
+@[nogc]
+def mode_multiboot() -> String
+  "multiboot"
+end
+
+class MultibootOptions
+  menu_theme: String
+  timeout_seconds: I32
+  create_data_part: Bool
+  data_part_label: String
+  disable_extra_boot: Bool
+
+  def initialize(
+    @menu_theme: String = "",
+    @timeout_seconds: I32 = 0,
+    @create_data_part: Bool = false,
+    @data_part_label: String = "",
+    @disable_extra_boot: Bool = false
+  )
+  end
+end
+
+class JobSpec
+  image_path: String
+  image_paths: Array[String]
+  mode: String
+  device_path: String
+  volume_label: String
+  verify: Bool
+  include_fixed_usb: Bool
+  unattend: UnattendOptions
+  multiboot: MultibootOptions
+
+  def initialize()
+    @image_path = ""
+    @image_paths = Array[String].new()
+    @mode = mode_auto()
+    @device_path = ""
+    @volume_label = ""
+    @verify = false
+    @include_fixed_usb = false
+    @unattend = unattend.default_options()
+    @multiboot = MultibootOptions.new()
+  end
+
+  def effective_images() -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @image_paths.len
+      if @image_paths[i].len > 0
+        out.push(@image_paths[i])
+      end
+      i += 1
+    end
+    if out.len == 0 and @image_path.len > 0
+      out.push(@image_path)
+    end
+    out
+  end
+end
+
+class ProgressEvent
+  phase: String
+  bytes_done: U64
+  bytes_total: U64
+  speed_bps: F64
+  percent: F64
+  message: String
+  sha256: String
+  done: Bool
+  error_msg: String
+
+  def initialize(
+    @phase: String = "",
+    @bytes_done: U64 = 0,
+    @bytes_total: U64 = 0,
+    @speed_bps: F64 = 0.0,
+    @percent: F64 = 0.0,
+    @message: String = "",
+    @sha256: String = "",
+    @done: Bool = false,
+    @error_msg: String = ""
+  )
+  end
+end
+
+def progress_event_to_json(ev: ProgressEvent) -> JsonValue
+  fields = Array[JsonField].new()
+  fields.push(JsonField.new("phase", json.j_str(ev.phase)))
+  fields.push(JsonField.new("bytes_done", json.j_int(ev.bytes_done.to_i64)))
+  fields.push(JsonField.new("bytes_total", json.j_int(ev.bytes_total.to_i64)))
+  fields.push(JsonField.new("speed_bps", json.j_num(ev.speed_bps)))
+  fields.push(JsonField.new("percent", json.j_num(ev.percent)))
+  fields.push(JsonField.new("message", json.j_str(ev.message)))
+  if ev.sha256.len > 0
+    fields.push(JsonField.new("sha256", json.j_str(ev.sha256)))
+  end
+  if ev.done
+    fields.push(JsonField.new("done", json.j_bool(true)))
+  end
+  if ev.error_msg.len > 0
+    fields.push(JsonField.new("error", json.j_str(ev.error_msg)))
+  end
+  json.j_obj(fields)
+end
+
+def progress_event_to_json_str(ev: ProgressEvent) -> String
+  json.stringify(progress_event_to_json(ev))
+end
+
+def parse_progress_event(line: String) -> Result[ProgressEvent, String]
+  v = json.parse(line)?
+  ev = ProgressEvent.new()
+  p = json.obj_get_str(v, "phase")
+  if p != nil
+    ev.phase = p
+  end
+  bd = json.obj_get_i64(v, "bytes_done")
+  if bd != nil and bd >= 0
+    ev.bytes_done = bd.to_u64
+  end
+  bt = json.obj_get_i64(v, "bytes_total")
+  if bt != nil and bt >= 0
+    ev.bytes_total = bt.to_u64
+  end
+  sp_v = json.obj_get(v, "speed_bps")
+  if sp_v != nil
+    sp = json.as_f64(sp_v)
+    if sp != nil
+      ev.speed_bps = sp
+    end
+  end
+  pc_v = json.obj_get(v, "percent")
+  if pc_v != nil
+    pc = json.as_f64(pc_v)
+    if pc != nil
+      ev.percent = pc
+    end
+  end
+  msg = json.obj_get_str(v, "message")
+  if msg != nil
+    ev.message = msg
+  end
+  sh = json.obj_get_str(v, "sha256")
+  if sh != nil
+    ev.sha256 = sh
+  end
+  dn = json.obj_get_bool(v, "done")
+  if dn != nil
+    ev.done = dn
+  end
+  er = json.obj_get_str(v, "error")
+  if er != nil
+    ev.error_msg = er
+  end
+  Result[ProgressEvent, String].ok(ev)
+end
+
+def job_spec_to_json_str(spec: JobSpec) -> String
+  fields = Array[JsonField].new()
+  fields.push(JsonField.new("image_path", json.j_str(spec.image_path)))
+  if spec.image_paths.len > 0
+    arr = Array[JsonValue].new()
+    i: Usize = 0
+    while i < spec.image_paths.len
+      arr.push(json.j_str(spec.image_paths[i]))
+      i += 1
+    end
+    fields.push(JsonField.new("image_paths", json.j_arr(arr)))
+  end
+  fields.push(JsonField.new("mode", json.j_str(spec.mode)))
+  fields.push(JsonField.new("device_path", json.j_str(spec.device_path)))
+  if spec.volume_label.len > 0
+    fields.push(JsonField.new("volume_label", json.j_str(spec.volume_label)))
+  end
+  fields.push(JsonField.new("verify", json.j_bool(spec.verify)))
+  fields.push(JsonField.new("include_fixed_usb", json.j_bool(spec.include_fixed_usb)))
+
+  uf = Array[JsonField].new()
+  uf.push(JsonField.new("bypass_requirements", json.j_bool(spec.unattend.bypass_requirements)))
+  uf.push(JsonField.new("bypass_msa", json.j_bool(spec.unattend.bypass_msa)))
+  uf.push(JsonField.new("disable_bitlocker", json.j_bool(spec.unattend.disable_bitlocker)))
+  uf.push(JsonField.new("skip_privacy", json.j_bool(spec.unattend.skip_privacy)))
+  if spec.unattend.local_username.len > 0
+    uf.push(JsonField.new("local_username", json.j_str(spec.unattend.local_username)))
+  end
+  fields.push(JsonField.new("unattend", json.j_obj(uf)))
+
+  mf = Array[JsonField].new()
+  if spec.multiboot.menu_theme.len > 0
+    mf.push(JsonField.new("menu_theme", json.j_str(spec.multiboot.menu_theme)))
+  end
+  if spec.multiboot.timeout_seconds != 0
+    mf.push(JsonField.new("timeout_seconds", json.j_int(spec.multiboot.timeout_seconds.to_i64)))
+  end
+  if spec.multiboot.create_data_part
+    mf.push(JsonField.new("create_data_part", json.j_bool(true)))
+  end
+  if spec.multiboot.data_part_label.len > 0
+    mf.push(JsonField.new("data_part_label", json.j_str(spec.multiboot.data_part_label)))
+  end
+  if spec.multiboot.disable_extra_boot
+    mf.push(JsonField.new("disable_extra_boot", json.j_bool(true)))
+  end
+  fields.push(JsonField.new("multiboot", json.j_obj(mf)))
+
+  json.stringify(json.j_obj(fields))
+end
+
+def parse_job_spec_json(raw: String) -> Result[JobSpec, String]
+  v = json.parse(raw)?
+  spec = JobSpec.new()
+
+  ip = json.obj_get_str(v, "image_path")
+  if ip != nil
+    spec.image_path = ip
+  end
+  ips_v = json.obj_get(v, "image_paths")
+  if ips_v != nil
+    ips = json.as_arr(ips_v)
+    if ips != nil
+      i: Usize = 0
+      while i < ips.len
+        s = json.as_str(ips[i])
+        if s != nil
+          spec.image_paths.push(s)
+        end
+        i += 1
+      end
+    end
+  end
+  md = json.obj_get_str(v, "mode")
+  if md != nil
+    spec.mode = md
+  end
+  dp = json.obj_get_str(v, "device_path")
+  if dp != nil
+    spec.device_path = dp
+  end
+  vl = json.obj_get_str(v, "volume_label")
+  if vl != nil
+    spec.volume_label = vl
+  end
+  vf = json.obj_get_bool(v, "verify")
+  if vf != nil
+    spec.verify = vf
+  end
+  inc = json.obj_get_bool(v, "include_fixed_usb")
+  if inc != nil
+    spec.include_fixed_usb = inc
+  end
+
+  uv = json.obj_get(v, "unattend")
+  if uv != nil
+    br = json.obj_get_bool(uv, "bypass_requirements")
+    bm = json.obj_get_bool(uv, "bypass_msa")
+    db = json.obj_get_bool(uv, "disable_bitlocker")
+    sp = json.obj_get_bool(uv, "skip_privacy")
+    lu = json.obj_get_str(uv, "local_username")
+    lu_s = ""
+    if lu != nil
+      lu_s = lu
+    end
+    spec.unattend = UnattendOptions.new(
+      br != nil and br,
+      bm != nil and bm,
+      db != nil and db,
+      sp != nil and sp,
+      lu_s
+    )
+  end
+
+  mv = json.obj_get(v, "multiboot")
+  if mv != nil
+    mt = json.obj_get_str(mv, "menu_theme")
+    ts = json.obj_get_i64(mv, "timeout_seconds")
+    cdp = json.obj_get_bool(mv, "create_data_part")
+    dpl = json.obj_get_str(mv, "data_part_label")
+    deb = json.obj_get_bool(mv, "disable_extra_boot")
+    mt_s = ""
+    if mt != nil
+      mt_s = mt
+    end
+    ts_i: I32 = 0
+    if ts != nil
+      ts_i = ts.to_i32
+    end
+    dpl_s = ""
+    if dpl != nil
+      dpl_s = dpl
+    end
+    spec.multiboot = MultibootOptions.new(
+      mt_s,
+      ts_i,
+      cdp != nil and cdp,
+      dpl_s,
+      deb != nil and deb
+    )
+  end
+
+  Result[JobSpec, String].ok(spec)
+end
+
+class CancelToken
+  mtx: Mutex
+  cancelled: Bool
+  sentinel_path: String
+
+  def initialize(@sentinel_path: String = "")
+    @mtx = Mutex.new()
+    @cancelled = false
+  end
+
+  def cancel() -> Void
+    @mtx.lock()
+    @cancelled = true
+    @mtx.unlock()
+  end
+
+  def is_cancelled() -> Bool
+    @mtx.lock()
+    c = @cancelled
+    @mtx.unlock()
+    if c
+      return true
+    end
+    if @sentinel_path.len > 0 and fs.exists(@sentinel_path)
+      self.cancel()
+      return true
+    end
+    false
+  end
+
+  def check() -> Result[Bool, String]
+    if self.is_cancelled()
+      return Result[Bool, String].err("operation cancelled")
+    end
+    Result[Bool, String].ok(true)
+  end
+end
+
+class ProgressSink
+  mtx: Mutex
+  record_history: Bool
+  print_json_stdout: Bool
+  print_cli: Bool
+  events_file_path: String
+  history: Array[ProgressEvent]
+  seq: I64
+  last_phase: String
+
+  def initialize()
+    @mtx = Mutex.new()
+    @record_history = false
+    @print_json_stdout = false
+    @print_cli = false
+    @events_file_path = ""
+    @history = Array[ProgressEvent].new()
+    @seq = 0
+    @last_phase = ""
+  end
+
+  def emit(ev: ProgressEvent) -> Void
+    @mtx.lock()
+    @seq += 1
+    if @record_history
+      @history.push(ev)
+    end
+    if @print_json_stdout
+      puts(progress_event_to_json_str(ev))
+      process.flush_stdout()
+    end
+    if @events_file_path.len > 0
+      f_res = fs.open_append(@events_file_path)
+      match f_res
+      when .ok(f)
+        line = "#{progress_event_to_json_str(ev)}\n"
+        _ = f.write_str(line)
+        _ = f.sync()
+        f.close()
+      when .err(_)
+      end
+    end
+    if @print_cli
+      if ev.phase == "flashing" or ev.phase == "verifying" or ev.phase == "copying"
+        pct_i = ev.percent.to_i64
+        spd_str = dtype.format_bytes(ev.speed_bps.to_u64)
+        puts("  [#{ev.phase}] #{pct_i}% — #{ev.message} (#{spd_str}/s)")
+      else
+        puts("  [#{ev.phase}] #{ev.message}")
+      end
+      process.flush_stdout()
+    end
+    @last_phase = ev.phase
+    @mtx.unlock()
+  end
+
+  def snapshot_from(start_idx: Usize) -> Array[ProgressEvent]
+    out = Array[ProgressEvent].new()
+    @mtx.lock()
+    i = start_idx
+    while i < @history.len
+      out.push(@history[i])
+      i += 1
+    end
+    @mtx.unlock()
+    out
+  end
+
+  def current_seq() -> I64
+    @mtx.lock()
+    s = @seq
+    @mtx.unlock()
+    s
+  end
+end
+
+def new_noop_sink() -> ProgressSink
+  ProgressSink.new()
+end
+
+def new_recording_sink() -> ProgressSink
+  s = ProgressSink.new()
+  s.record_history = true
+  s
+end
+
+def new_cli_sink() -> ProgressSink
+  s = ProgressSink.new()
+  s.print_cli = true
+  s
+end
+
+def new_worker_stdout_sink() -> ProgressSink
+  s = ProgressSink.new()
+  s.print_json_stdout = true
+  s
+end
+
+def new_worker_file_sink(events_path: String) -> ProgressSink
+  s = ProgressSink.new()
+  s.events_file_path = events_path
+  s
+end
+
+class SpeedTracker
+  start_ns: I64
+  last_emit_ns: I64
+  total_bytes: U64
+
+  def initialize(@total_bytes: U64)
+    now = time.monotonic_ns()
+    @start_ns = now
+    @last_emit_ns = now
+  end
+
+  def should_emit(force: Bool) -> Bool
+    now = time.monotonic_ns()
+    if force or (now - @last_emit_ns) >= 150000000
+      @last_emit_ns = now
+      return true
+    end
+    false
+  end
+
+  def speed(done: U64) -> F64
+    elapsed_ns = time.monotonic_ns() - @start_ns
+    sec = elapsed_ns.to_f64 / 1000000000.0
+    if sec <= 0.001
+      return 0.0
+    end
+    done.to_f64 / sec
+  end
+
+  def percent(done: U64) -> F64
+    if @total_bytes == 0
+      return 0.0
+    end
+    p = done.to_f64 * 100.0 / @total_bytes.to_f64
+    if p > 100.0
+      return 100.0
+    end
+    p
+  end
+end

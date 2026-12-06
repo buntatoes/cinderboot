@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unified random-access block, windowed section, and multi-extent I/O
+# backed by File, Slice[U8], or a parent BlockDev extent table.
+
+import "std/result"
+import "std/fs" as fs
+
+struct BlockExtent
+  offset: I64
+  length: I64
+end
+
+class BlockDev
+  # mode: 0 = File, 1 = Slice[U8], 2 = multi-extent view over parent BlockDev.
+  mode: I32
+  file: File?
+  mem: Slice[U8]
+  parent: BlockDev?
+  extents: Array[BlockExtent]
+  base: I64
+  limit: I64
+
+  def initialize(
+    @mode: I32,
+    @file: File?,
+    @mem: Slice[U8],
+    @parent: BlockDev?,
+    @extents: Array[BlockExtent],
+    @base: I64,
+    @limit: I64
+  )
+  end
+
+  def section(offset: I64, length: I64) -> BlockDev
+    new_base = @base + offset
+    new_lim = length
+    if @limit >= 0
+      avail = @limit - offset
+      if avail < 0
+        avail = 0
+      end
+      if new_lim < 0 or new_lim > avail
+        new_lim = avail
+      end
+    end
+    BlockDev.new(@mode, @file, @mem, @parent, @extents, new_base, new_lim)
+  end
+
+  def size() -> Result[I64, String]
+    if @limit >= 0
+      return Result[I64, String].ok(@limit)
+    end
+    if @mode == 1
+      rem = @mem.len.to_i64 - @base
+      if rem < 0
+        rem = 0
+      end
+      return Result[I64, String].ok(rem)
+    end
+    if @mode == 2
+      total: I64 = 0
+      i: Usize = 0
+      while i < @extents.len
+        total += @extents[i].length
+        i += 1
+      end
+      rem = total - @base
+      if rem < 0
+        rem = 0
+      end
+      return Result[I64, String].ok(rem)
+    end
+    f = @file
+    if f == nil
+      return Result[I64, String].err("block device has no backing file")
+    end
+    sz = f.size()?
+    rem = sz - @base
+    if rem < 0
+      rem = 0
+    end
+    Result[I64, String].ok(rem)
+  end
+
+  def read_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    if offset < 0
+      return Result[Usize, String].err("negative read_at offset #{offset}")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    want = buf.len
+    if @limit >= 0
+      if offset >= @limit
+        return Result[Usize, String].ok(0)
+      end
+      avail = (@limit - offset).to_usize
+      if avail < want
+        want = avail
+      end
+    end
+    abs_off = @base + offset
+    if @mode == 1
+      if abs_off >= @mem.len.to_i64
+        return Result[Usize, String].ok(0)
+      end
+      au = abs_off.to_usize
+      avail = @mem.len - au
+      take = want
+      if avail < take
+        take = avail
+      end
+      i: Usize = 0
+      while i < take
+        buf[i] = @mem[au + i]
+        i += 1
+      end
+      return Result[Usize, String].ok(take)
+    end
+    if @mode == 2
+      p = @parent
+      if p == nil
+        return Result[Usize, String].err("extent block device has no parent")
+      end
+      total: Usize = 0
+      cur_off = abs_off
+      logical_pos: I64 = 0
+      ei: Usize = 0
+      while ei < @extents.len and total < want
+        ext = @extents[ei]
+        ext_end = logical_pos + ext.length
+        if cur_off < ext_end
+          in_ext = cur_off - logical_pos
+          avail = ext.length - in_ext
+          chunk = (want - total).to_i64
+          if chunk > avail
+            chunk = avail
+          end
+          n = p.read_at(buf.slice(total, total + chunk.to_usize), ext.offset + in_ext)?
+          total += n
+          cur_off += n.to_i64
+          if n < chunk.to_usize
+            break
+          end
+        end
+        logical_pos = ext_end
+        ei += 1
+      end
+      return Result[Usize, String].ok(total)
+    end
+    f = @file
+    if f == nil
+      return Result[Usize, String].err("block device has no backing file")
+    end
+    f.read_at(buf.slice(0, want), abs_off)
+  end
+
+  def read_exact_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    total: Usize = 0
+    while total < buf.len
+      n = self.read_at(buf.slice(total, buf.len), offset + total.to_i64)?
+      if n == 0
+        return Result[Usize, String].err("unexpected EOF at offset #{offset + total.to_i64}")
+      end
+      total += n
+    end
+    Result[Usize, String].ok(total)
+  end
+
+  def write_all_at(buf: Slice[U8], offset: I64) -> Result[Usize, String]
+    if offset < 0
+      return Result[Usize, String].err("negative write_at offset #{offset}")
+    end
+    if buf.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    if @limit >= 0 and offset + buf.len.to_i64 > @limit
+      return Result[Usize, String].err("write past section limit at offset #{offset}")
+    end
+    abs_off = @base + offset
+    if @mode == 1
+      if abs_off + buf.len.to_i64 > @mem.len.to_i64
+        return Result[Usize, String].err("write past memory disk bounds at offset #{abs_off}")
+      end
+      au = abs_off.to_usize
+      i: Usize = 0
+      while i < buf.len
+        @mem[au + i] = buf[i]
+        i += 1
+      end
+      return Result[Usize, String].ok(buf.len)
+    end
+    if @mode == 2
+      return Result[Usize, String].err("extent block device is read-only")
+    end
+    f = @file
+    if f == nil
+      return Result[Usize, String].err("block device has no backing file")
+    end
+    f.write_all_at(buf, abs_off)
+  end
+
+  def sync() -> Result[Bool, String]
+    if @mode != 0
+      return Result[Bool, String].ok(true)
+    end
+    f = @file
+    if f == nil
+      return Result[Bool, String].err("block device has no backing file")
+    end
+    f.sync()
+  end
+end
+
+def from_file(f: File, size: I64 = -1) -> BlockDev
+  empty = "".slice(0, 0)
+  BlockDev.new(0, f, empty, nil, Array[BlockExtent].new(), 0, size)
+end
+
+def from_slice(s: Slice[U8]) -> BlockDev
+  BlockDev.new(1, nil, s, nil, Array[BlockExtent].new(), 0, s.len.to_i64)
+end
+
+def from_extents(parent: BlockDev, extents: Array[BlockExtent], size: I64) -> BlockDev
+  empty = "".slice(0, 0)
+  BlockDev.new(2, nil, empty, parent, extents, 0, size)
+end

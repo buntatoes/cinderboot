@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Shared read-only filesystem tree model for ISO9660, UDF 1.02, and in-memory test images.
+
+import "std/result"
+import "std/str" as str
+import "std/map"
+import "std/io"
+import "src/io/block" as block
+
+class ImageEntry
+  path: String
+  size: U64
+  is_dir: Bool
+
+  def initialize(@path: String, @size: U64, @is_dir: Bool)
+  end
+end
+
+class ImageNode
+  entry: ImageEntry
+  has_inline: Bool
+  inline_data: Array[U8]
+  extents: Array[BlockExtent]
+
+  def initialize(
+    @entry: ImageEntry,
+    @has_inline: Bool,
+    @inline_data: Array[U8],
+    @extents: Array[BlockExtent]
+  )
+  end
+end
+
+def normalize_rel_path(p: String) -> String
+  segs = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i <= p.len
+    at_sep = (i == p.len) or p[i] == 47 or p[i] == 92
+    if at_sep
+      if i > start
+        seg = p.slice(start, i).to_string
+        if seg == "."
+          # skip
+        elsif seg == ".."
+          if segs.len > 0
+            _ = segs.pop()
+          end
+        else
+          segs.push(seg)
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  if segs.len == 0
+    return ""
+  end
+  out = ByteBuf.new()
+  si: Usize = 0
+  while si < segs.len
+    if si > 0
+      out.write_byte(47)
+    end
+    out.write_str(segs[si])
+    si += 1
+  end
+  out.to_string()
+end
+
+class ImageFs
+  format_name: String
+  volume_label: String
+  fs_uuid: String
+  has_el_torito: Bool
+  el_torito_catalog_lba: U32
+  dev: BlockDev?
+  entries: Array[ImageEntry]
+  nodes: Array[ImageNode]
+  index: StrIntMap
+  lower_index: StrIntMap
+
+  def initialize(@format_name: String, @volume_label: String, @dev: BlockDev?)
+    @fs_uuid = ""
+    @has_el_torito = false
+    @el_torito_catalog_lba = 0
+    @entries = Array[ImageEntry].new()
+    @nodes = Array[ImageNode].new()
+    @index = StrIntMap.new()
+    @lower_index = StrIntMap.new()
+  end
+
+  def add_node(node: ImageNode) -> Void
+    idx = @nodes.len.to_i64
+    @entries.push(node.entry)
+    @nodes.push(node)
+    @index.set(node.entry.path, idx)
+    lkey = str.to_lower(node.entry.path)
+    if !@lower_index.has(lkey)
+      @lower_index.set(lkey, idx)
+    end
+  end
+
+  def find_node_idx(rel_path: String) -> I64?
+    key = normalize_rel_path(rel_path)
+    exact = @index.get(key)
+    if exact != nil
+      return exact
+    end
+    @lower_index.get(str.to_lower(key))
+  end
+
+  def open_block(rel_path: String) -> Result[BlockDev, String]
+    idx = self.find_node_idx(rel_path)
+    if idx == nil
+      return Result[BlockDev, String].err("#{@format_name} file not found: #{rel_path}")
+    end
+    node = @nodes[idx.to_usize]
+    if node.entry.is_dir
+      return Result[BlockDev, String].err("#{@format_name} path is a directory: #{rel_path}")
+    end
+    if node.has_inline
+      return Result[BlockDev, String].ok(block.from_slice(node.inline_data.as_slice))
+    end
+    d = @dev
+    if d == nil
+      return Result[BlockDev, String].err("#{@format_name} has no backing device")
+    end
+    if node.extents.len == 1
+      ext = node.extents[0]
+      sz = node.entry.size.to_i64
+      if ext.length < sz
+        sz = ext.length
+      end
+      return Result[BlockDev, String].ok(d.section(ext.offset, sz))
+    end
+    Result[BlockDev, String].ok(block.from_extents(d, node.extents, node.entry.size.to_i64))
+  end
+
+  def read_file_bytes(rel_path: String, max_bytes: U64 = 0) -> Result[Array[U8], String]
+    idx = self.find_node_idx(rel_path)
+    if idx == nil
+      return Result[Array[U8], String].err("#{@format_name} file not found: #{rel_path}")
+    end
+    node = @nodes[idx.to_usize]
+    if node.entry.is_dir
+      return Result[Array[U8], String].err("#{@format_name} path is a directory: #{rel_path}")
+    end
+    if max_bytes > 0 and node.entry.size > max_bytes
+      return Result[Array[U8], String].err("file '#{rel_path}' exceeds max size (#{node.entry.size} > #{max_bytes})")
+    end
+    if node.has_inline
+      out = Array[U8].new()
+      i: Usize = 0
+      while i < node.inline_data.len
+        out.push(node.inline_data[i])
+        i += 1
+      end
+      return Result[Array[U8], String].ok(out)
+    end
+    bdev = self.open_block(rel_path)?
+    sz = node.entry.size.to_usize
+    out = Array[U8].new()
+    if sz == 0
+      return Result[Array[U8], String].ok(out)
+    end
+    buf = Heap.alloc_slice[U8](sz)
+    defer Heap.free_slice(buf)
+    _ = bdev.read_exact_at(buf, 0)?
+    i: Usize = 0
+    while i < sz
+      out.push(buf[i])
+      i += 1
+    end
+    Result[Array[U8], String].ok(out)
+  end
+
+  def read_file_text(rel_path: String, max_bytes: U64 = 524288) -> String
+    res = self.read_file_bytes(rel_path, max_bytes)
+    match res
+    when .ok(arr)
+      arr.as_slice.to_string
+    when .err(_)
+      ""
+    end
+  end
+end
+
+def new_mem_fs(format_name: String, volume_label: String) -> ImageFs
+  ImageFs.new(format_name, volume_label, nil)
+end
+
+def add_mem_file(fs_obj: ImageFs, rel_path: String, content: String) -> Void
+  data = Array[U8].new()
+  i: Usize = 0
+  while i < content.len
+    data.push(content[i])
+    i += 1
+  end
+  ent = ImageEntry.new(normalize_rel_path(rel_path), data.len.to_u64, false)
+  fs_obj.add_node(ImageNode.new(ent, true, data, Array[BlockExtent].new()))
+end

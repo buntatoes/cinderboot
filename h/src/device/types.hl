@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Storage drive types, safety target validation, and binary size formatting.
+
+import "std/result"
+import "std/str" as str
+
+struct ListOptions
+  include_fixed_usb: Bool
+end
+
+class Drive
+  id: String
+  device_path: String
+  model: String
+  vendor: String
+  serial: String
+  size_bytes: U64
+  sector_size: U32
+  bus_type: String
+  removable: Bool
+  is_usb: Bool
+  is_system_disk: Bool
+  mount_points: Array[String]
+  drive_letters: Array[String]
+  disk_number: U32
+
+  def initialize(
+    @id: String,
+    @device_path: String,
+    @model: String,
+    @vendor: String,
+    @serial: String,
+    @size_bytes: U64,
+    @sector_size: U32,
+    @bus_type: String,
+    @removable: Bool,
+    @is_usb: Bool,
+    @is_system_disk: Bool,
+    @mount_points: Array[String],
+    @drive_letters: Array[String],
+    @disk_number: U32
+  )
+  end
+
+  def display_label() -> String
+    name = str.trim("#{@vendor} #{@model}")
+    if name.len == 0
+      name = "USB Storage Device"
+    end
+    suffix = @device_path
+    if @drive_letters.len > 0
+      suffix = "#{str.join(@drive_letters, ", ")} — #{@device_path}"
+    end
+    "#{name} (#{format_bytes(@size_bytes)}) [#{suffix}]"
+  end
+end
+
+def format_fixed_1dp(num: U64, unit: U64, suffix: String) -> String
+  tenths = (num * 10 + unit / 2) / unit
+  whole = tenths / 10
+  frac = tenths % 10
+  "#{whole}.#{frac} #{suffix}"
+end
+
+def format_fixed_2dp(num: U64, unit: U64, suffix: String) -> String
+  hundredths = (num * 100 + unit / 2) / unit
+  whole = hundredths / 100
+  frac = hundredths % 100
+  if frac < 10
+    return "#{whole}.0#{frac} #{suffix}"
+  end
+  "#{whole}.#{frac} #{suffix}"
+end
+
+def format_bytes(b: U64) -> String
+  kib: U64 = 1024
+  mib: U64 = 1048576
+  gib: U64 = 1073741824
+  tib: U64 = 1099511627776
+  if b >= tib
+    return format_fixed_2dp(b, tib, "TiB")
+  elsif b >= gib
+    return format_fixed_2dp(b, gib, "GiB")
+  elsif b >= mib
+    return format_fixed_1dp(b, mib, "MiB")
+  elsif b >= kib
+    return format_fixed_1dp(b, kib, "KiB")
+  end
+  "#{b} B"
+end
+
+def trim_right_slashes(s: String) -> String
+  stop = s.len
+  while stop > 0 and (s[stop - 1] == 92 or s[stop - 1] == 47)
+    stop -= 1
+  end
+  s.slice(0, stop).to_string
+end
+
+def is_protected_mount(mount_point: String) -> Bool
+  mp = str.trim(mount_point)
+  if mp.len == 0
+    return false
+  end
+  if mp == "/" or mp == "/boot" or mp == "/boot/efi" or mp == "/efi" or mp == "/home" or mp == "/usr" or mp == "/var" or mp == "/etc" or mp == "/opt" or mp == "/nix" or mp == "/root"
+    return true
+  end
+  upper = str.to_upper(trim_right_slashes(mp))
+  upper == "C:"
+end
+
+def validate_target(d: Drive, allow_non_removable_usb: Bool) -> Result[Bool, String]
+  if str.trim(d.device_path).len == 0
+    return Result[Bool, String].err("target device path is empty")
+  end
+  if d.size_bytes == 0
+    return Result[Bool, String].err("target device reports zero capacity")
+  end
+  if d.is_system_disk
+    return Result[Bool, String].err("refusing to write to a system or OS-mounted disk: #{d.device_path}")
+  end
+  i: Usize = 0
+  while i < d.mount_points.len
+    mp = d.mount_points[i]
+    if is_protected_mount(mp)
+      return Result[Bool, String].err("refusing to write to a system or OS-mounted disk: #{d.device_path} hosts protected mount '#{mp}'")
+    end
+    i += 1
+  end
+  if !d.is_usb
+    return Result[Bool, String].err("refusing to write to a non-removable or non-USB disk: #{d.device_path} (bus=#{d.bus_type})")
+  end
+  if !d.removable and !allow_non_removable_usb
+    return Result[Bool, String].err("refusing to write to a non-removable or non-USB disk: #{d.device_path} is a fixed USB disk (enable USB HDD override to target)")
+  end
+  Result[Bool, String].ok(true)
+end

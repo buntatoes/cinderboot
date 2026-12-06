@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H GPT + FAT32 ISO extraction with automatic lossless >4 GiB WIM splitting
+# and optional Windows 10/11 autounattend.xml injection.
+
+import "std/result"
+import "std/fs" as fs
+import "std/str" as str
+import "src/io/block" as block
+import "src/fs/gpt" as gpt
+import "src/fs/fat32" as fat32
+import "src/wim/split" as wim
+import "src/unattend/unattend" as unattend
+import "src/device/types" as dtype
+import "src/device/device" as device
+import "src/image/detect" as detect
+import "src/image/distro" as distro
+import "src/flash/job" as job
+
+const fat32_file_limit: U64 = 0xFFFFFFFF
+
+def stem_without_ext(base: String) -> String
+  last_dot: I64 = -1
+  i: Usize = 0
+  while i < base.len
+    if base[i] == 46
+      last_dot = i.to_i64
+    end
+    i += 1
+  end
+  if last_dot > 0
+    return base.slice(0, last_dot.to_usize).to_string
+  end
+  base
+end
+
+def write_iso_fat32(
+  cancel: CancelToken,
+  spec: JobSpec,
+  info: ImageInfo,
+  dst: BlockDev,
+  disk_size: U64,
+  sector_size: U32,
+  sink: ProgressSink
+) -> Result[Bool, String]
+  iso_file = fs.open_read(spec.image_path)?
+  defer iso_file.close()
+  iso_sz = iso_file.size()?
+  iso_dev = block.from_file(iso_file, iso_sz)
+
+  iso_fs = detect.open_image_fs(iso_dev, iso_sz)?
+
+  total_bytes: U64 = 0
+  ei: Usize = 0
+  while ei < iso_fs.entries.len
+    e = iso_fs.entries[ei]
+    if !e.is_dir
+      total_bytes += e.size
+    end
+    ei += 1
+  end
+
+  overhead: U64 = 67108864
+  if total_bytes + overhead > disk_size
+    return Result[Bool, String].err("ISO contents (#{dtype.format_bytes(total_bytes)}) exceed target drive capacity (#{dtype.format_bytes(disk_size)})")
+  end
+
+  label = str.trim(spec.volume_label)
+  if label.len == 0
+    label = str.trim(info.volume_label)
+  end
+  if label.len == 0
+    label = "CINDERBOOT"
+  end
+
+  sink.emit(ProgressEvent.new("partition", 0, total_bytes, 0.0, 0.0, "Writing GPT partition table and formatting FAT32..."))
+  reg = gpt.write_single_partition_gpt(dst, disk_size, sector_size, gpt.gpt_type_basic_data(), label)?
+  fw = fat32.format_fat32(dst, reg.offset.to_i64, reg.size, sector_size, label)?
+
+  tracker = SpeedTracker.new(total_bytes)
+  copied: U64 = 0
+  chunk_buf = Heap.alloc_slice[U8](1048576)
+  defer Heap.free_slice(chunk_buf)
+
+  ei = 0
+  while ei < iso_fs.entries.len
+    c_chk = cancel.check()
+    match c_chk
+    when .ok(_)
+    when .err(ce)
+      fw.abort()
+      return Result[Bool, String].err(ce)
+    end
+
+    e = iso_fs.entries[ei]
+    if e.is_dir
+      mk_res = fw.mkdir_all(e.path)
+      match mk_res
+      when .ok(_)
+      when .err(me)
+        fw.abort()
+        return Result[Bool, String].err("mkdir '#{e.path}': #{me}")
+      end
+      ei += 1
+      next
+    end
+
+    # Automatically split >4 GiB .wim files into Secure Boot FAT32 .swm parts.
+    if e.size > fat32_file_limit and str.ends_with(str.to_lower(e.path), ".wim")
+      sink.emit(ProgressEvent.new(
+        "splitting-wim",
+        copied,
+        total_bytes,
+        0.0,
+        tracker.percent(copied),
+        "Splitting #{e.path} (#{dtype.format_bytes(e.size)}) into Secure Boot FAT32 .swm parts..."
+      ))
+      wim_dev_res = iso_fs.open_block(e.path)
+      match wim_dev_res
+      when .ok(wim_dev)
+        plan_res = wim.plan_split(wim_dev, wim.default_max_part_size())
+        match plan_res
+        when .ok(plan)
+          dir_name = distro.path_dir_posix(e.path)
+          stem = stem_without_ext(distro.path_base_posix(e.path))
+          total_parts = plan.total_parts()
+          pi: Usize = 0
+          while pi < plan.parts.len
+            part_num = plan.parts[pi].part_number
+            part_file = wim.part_file_name(stem, part_num)
+            dest_rel = part_file
+            if dir_name != "." and dir_name.len > 0
+              dest_rel = "#{dir_name}/#{part_file}"
+            end
+            pr = plan.open_part(pi)
+            w_res = fw.begin_file(dest_rel, pr.exact_size())
+            match w_res
+            when .ok(w)
+              while true
+                if cancel.is_cancelled()
+                  w.abort()
+                  fw.abort()
+                  return Result[Bool, String].err("operation cancelled")
+                end
+                r_res = pr.read(chunk_buf)
+                match r_res
+                when .ok(n)
+                  if n == 0
+                    break
+                  end
+                  ww_res = w.write(chunk_buf.slice(0, n))
+                  match ww_res
+                  when .ok(_)
+                    copied += n.to_u64
+                    if tracker.should_emit(false)
+                      spd = tracker.speed(copied)
+                      sink.emit(ProgressEvent.new(
+                        "copying",
+                        copied,
+                        total_bytes,
+                        spd,
+                        tracker.percent(copied),
+                        "Writing #{dest_rel} (#{part_num}/#{total_parts}) (#{dtype.format_bytes(spd.to_u64)}/s)"
+                      ))
+                    end
+                  when .err(we)
+                    w.abort()
+                    fw.abort()
+                    return Result[Bool, String].err(we)
+                  end
+                when .err(re)
+                  w.abort()
+                  fw.abort()
+                  return Result[Bool, String].err(re)
+                end
+              end
+              f_res = w.finish()
+              match f_res
+              when .ok(_)
+              when .err(fe)
+                fw.abort()
+                return Result[Bool, String].err(fe)
+              end
+            when .err(be)
+              fw.abort()
+              return Result[Bool, String].err(be)
+            end
+            pi += 1
+          end
+        when .err(pe)
+          fw.abort()
+          return Result[Bool, String].err("split #{e.path} into .swm parts: #{pe}")
+        end
+      when .err(oe)
+        fw.abort()
+        return Result[Bool, String].err("open WIM for splitting: #{oe}")
+      end
+      ei += 1
+      next
+    end
+
+    if e.size > fat32_file_limit
+      fw.abort()
+      return Result[Bool, String].err("file '#{e.path}' (#{dtype.format_bytes(e.size)}) exceeds FAT32 4 GiB limit and is not a splittable .wim archive")
+    end
+
+    src_res = iso_fs.open_block(e.path)
+    match src_res
+    when .ok(src_dev)
+      w_res = fw.begin_file(e.path, e.size)
+      match w_res
+      when .ok(w)
+        rem = e.size
+        off: I64 = 0
+        while rem > 0
+          if cancel.is_cancelled()
+            w.abort()
+            fw.abort()
+            return Result[Bool, String].err("operation cancelled")
+          end
+          want = chunk_buf.len
+          if rem < want.to_u64
+            want = rem.to_usize
+          end
+          rr = src_dev.read_exact_at(chunk_buf.slice(0, want), off)
+          match rr
+          when .ok(_)
+          when .err(re)
+            w.abort()
+            fw.abort()
+            return Result[Bool, String].err("read ISO entry '#{e.path}': #{re}")
+          end
+          ww = w.write(chunk_buf.slice(0, want))
+          match ww
+          when .ok(_)
+          when .err(we)
+            w.abort()
+            fw.abort()
+            return Result[Bool, String].err("write '#{e.path}' to FAT32: #{we}")
+          end
+          off += want.to_i64
+          rem -= want.to_u64
+          copied += want.to_u64
+          if tracker.should_emit(false)
+            spd = tracker.speed(copied)
+            sink.emit(ProgressEvent.new(
+              "copying",
+              copied,
+              total_bytes,
+              spd,
+              tracker.percent(copied),
+              "Writing #{e.path} (#{dtype.format_bytes(spd.to_u64)}/s)"
+            ))
+          end
+        end
+        fr = w.finish()
+        match fr
+        when .ok(_)
+        when .err(fe)
+          fw.abort()
+          return Result[Bool, String].err("finalize '#{e.path}' on FAT32: #{fe}")
+        end
+      when .err(be)
+        fw.abort()
+        return Result[Bool, String].err("begin FAT32 file '#{e.path}': #{be}")
+      end
+    when .err(se)
+      fw.abort()
+      return Result[Bool, String].err("open ISO entry '#{e.path}': #{se}")
+    end
+
+    ei += 1
+  end
+
+  # Inject optional Windows 10/11 autounattend.xml at USB root.
+  if unattend.is_enabled(spec.unattend)
+    xml_res = unattend.generate(spec.unattend)
+    match xml_res
+    when .ok(xml_opt)
+      if xml_opt != nil and xml_opt.len > 0
+        sink.emit(ProgressEvent.new("unattend", copied, total_bytes, 0.0, 99.0, "Writing autounattend.xml Windows customizations..."))
+        uw = fw.write_bytes("autounattend.xml", xml_opt.slice(0, xml_opt.len))
+        match uw
+        when .ok(_)
+        when .err(ue)
+          fw.abort()
+          return Result[Bool, String].err("write autounattend.xml: #{ue}")
+        end
+      end
+    when .err(xe)
+      fw.abort()
+      return Result[Bool, String].err(xe)
+    end
+  end
+
+  c_res = fw.close()
+  match c_res
+  when .ok(_)
+    Result[Bool, String].ok(true)
+  when .err(ce)
+    Result[Bool, String].err("finalize FAT32 filesystem: #{ce}")
+  end
+end
+
+def flash_iso_fat32_to_drive(
+  cancel: CancelToken,
+  spec: JobSpec,
+  info: ImageInfo,
+  drv: Drive,
+  sink: ProgressSink
+) -> Result[Bool, String]
+  f = device.open_raw_write(drv)?
+  dev = block.from_file(f, drv.size_bytes.to_i64)
+  w_res = write_iso_fat32(cancel, spec, info, dev, drv.size_bytes, drv.sector_size, sink)
+  match w_res
+  when .ok(_)
+  when .err(e)
+    f.close()
+    return Result[Bool, String].err(e)
+  end
+
+  sink.emit(ProgressEvent.new("sync", 0, 0, 0.0, 100.0, "Flushing FAT32 metadata and device caches..."))
+  s_res = f.sync()
+  match s_res
+  when .ok(_)
+  when .err(e)
+    f.close()
+    return Result[Bool, String].err("sync target device: #{e}")
+  end
+  f.close()
+  _ = device.reread_partition_table_path(drv.device_path)
+
+  sink.emit(ProgressEvent.new(
+    "complete",
+    0,
+    0,
+    0.0,
+    100.0,
+    "Bootable GPT + FAT32 USB created successfully (Secure Boot compatible)",
+    "",
+    true
+  ))
+  Result[Bool, String].ok(true)
+end

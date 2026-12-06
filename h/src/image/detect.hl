@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Automatic OS image inspection and flash mode recommendation.
+
+import "std/result"
+import "std/fs" as fs
+import "std/path" as path
+import "std/binary" as binary
+import "std/str" as str
+import "src/io/block" as block
+import "src/image/imagefs" as imagefs
+import "src/image/udf" as udf
+import "src/image/iso9660" as iso9660
+import "src/image/distro" as distro
+
+@[nogc]
+def kind_windows_iso() -> String
+  "windows-iso"
+end
+
+@[nogc]
+def kind_hybrid_linux_iso() -> String
+  "hybrid-linux-iso"
+end
+
+@[nogc]
+def kind_standard_iso() -> String
+  "standard-iso"
+end
+
+@[nogc]
+def kind_raw_image() -> String
+  "raw-image"
+end
+
+@[nogc]
+def kind_compressed_raw() -> String
+  "compressed-raw"
+end
+
+class ImageInfo
+  path: String
+  file_name: String
+  size_bytes: I64
+  kind: String
+  iso_format: String
+  volume_label: String
+  has_efi: Bool
+  has_hybrid_mbr: Bool
+  has_gpt: Bool
+  install_wim_path: String
+  install_wim_bytes: U64
+  requires_wim_split: Bool
+  distro_family: String
+  distro_badge: String
+  recommended_mode: String
+  summary: String
+
+  def initialize(@path: String, @file_name: String, @size_bytes: I64)
+    @kind = kind_raw_image()
+    @iso_format = ""
+    @volume_label = ""
+    @has_efi = false
+    @has_hybrid_mbr = false
+    @has_gpt = false
+    @install_wim_path = ""
+    @install_wim_bytes = 0
+    @requires_wim_split = false
+    @distro_family = ""
+    @distro_badge = ""
+    @recommended_mode = "raw"
+    @summary = ""
+  end
+end
+
+def format_gib_2dp(bytes: U64) -> String
+  gib: U64 = 1073741824
+  hundredths = (bytes * 100 + gib / 2) / gib
+  whole = hundredths / 100
+  frac = hundredths % 100
+  if frac < 10
+    return "#{whole}.0#{frac}"
+  end
+  "#{whole}.#{frac}"
+end
+
+def open_image_fs(dev: BlockDev, total_size: I64) -> Result[ImageFs, String]
+  u_res = udf.open_udf(dev, total_size)
+  match u_res
+  when .ok(ufs)
+    return Result[ImageFs, String].ok(ufs)
+  when .err(_)
+  end
+  i_res = iso9660.open_iso9660(dev, total_size)
+  match i_res
+  when .ok(ifs)
+    return Result[ImageFs, String].ok(ifs)
+  when .err(_)
+  end
+  Result[ImageFs, String].err("file is neither a valid UDF 1.02 nor ISO9660 image")
+end
+
+def inspect(img_path: String) -> Result[ImageInfo, String]
+  if !fs.exists(img_path)
+    return Result[ImageInfo, String].err("image not found: #{img_path}")
+  end
+  if fs.is_dir(img_path)
+    return Result[ImageInfo, String].err("image path is a directory: #{img_path}")
+  end
+  sz_opt = fs.file_size(img_path)
+  if sz_opt == nil
+    return Result[ImageInfo, String].err("cannot stat image: #{img_path}")
+  end
+
+  info = ImageInfo.new(img_path, path.basename(img_path), sz_opt)
+  lower = str.to_lower(img_path)
+  if str.ends_with(lower, ".gz") or str.ends_with(lower, ".bz2") or str.ends_with(lower, ".zip")
+    info.kind = kind_compressed_raw()
+    info.recommended_mode = "raw"
+    ext = "GZ"
+    if str.ends_with(lower, ".bz2")
+      ext = "BZ2"
+    elsif str.ends_with(lower, ".zip")
+      ext = "ZIP"
+    end
+    info.summary = "Compressed Disk Image (#{ext}) • Raw Stream Mode"
+    return Result[ImageInfo, String].ok(info)
+  end
+
+  f = fs.open_read(img_path)?
+  defer f.close()
+  dev = block.from_file(f, sz_opt)
+
+  # Check sector 0 MBR boot signature and sector 1 GPT signature.
+  hdr = StaticArray[U8, 1024].zero()
+  hr = dev.read_at(hdr.as_slice, 0)
+  match hr
+  when .ok(n)
+    if n >= 512
+      if hdr[510] == 0x55 and hdr[511] == 0xAA
+        p: Usize = 0
+        while p < 4
+          part_type = hdr[446 + p * 16 + 4]
+          part_secs = binary.get_u32_le(hdr.as_slice, 446 + p * 16 + 12)
+          if part_type != 0 and part_secs > 0
+            info.has_hybrid_mbr = true
+            break
+          end
+          p += 1
+        end
+      end
+      if n >= 520 and hdr.as_slice.slice(512, 520).to_string == "EFI PART"
+        info.has_gpt = true
+      end
+    end
+  when .err(_)
+  end
+
+  fs_res = open_image_fs(dev, sz_opt)
+  match fs_res
+  when .ok(img_fs)
+    info.iso_format = img_fs.format_name
+    info.volume_label = img_fs.volume_label
+
+    has_boot_wim = false
+    wim_path = ""
+    wim_size: U64 = 0
+
+    ei: Usize = 0
+    while ei < img_fs.entries.len
+      e = img_fs.entries[ei]
+      lp = str.to_lower(e.path)
+      if str.starts_with(lp, "efi/boot/boot") and str.ends_with(lp, ".efi")
+        info.has_efi = true
+      end
+      if lp == "sources/boot.wim"
+        has_boot_wim = true
+      end
+      if lp == "sources/install.wim" or lp == "sources/install.esd"
+        wim_path = e.path
+        wim_size = e.size
+      end
+      ei += 1
+    end
+
+    fat32_max: U64 = 0xFFFFFFFF
+    if has_boot_wim and wim_path.len > 0
+      info.kind = kind_windows_iso()
+      info.install_wim_path = wim_path
+      info.install_wim_bytes = wim_size
+      info.requires_wim_split = wim_size > fat32_max
+      info.recommended_mode = "windows-fat32"
+      if info.requires_wim_split
+        info.summary = "Windows Installer ISO (#{info.iso_format}) • Auto-Split WIM (#{format_gib_2dp(wim_size)} GiB) -> Secure Boot FAT32"
+      else
+        info.summary = "Windows Installer ISO (#{info.iso_format}) • GPT FAT32 UEFI Mode"
+      end
+      return Result[ImageInfo, String].ok(info)
+    end
+
+    prof = distro.detect_linux_boot(img_fs, info.file_name, info.volume_label, "")
+    if prof.family != distro.distro_generic()
+      info.distro_family = prof.family
+    end
+    info.distro_badge = prof.badge_label()
+
+    if info.has_hybrid_mbr or info.has_gpt
+      info.kind = kind_hybrid_linux_iso()
+      info.recommended_mode = "raw"
+      if info.distro_badge.len > 0
+        info.summary = "#{info.distro_badge} Hybrid Bootable ISO (#{info.iso_format}) • Direct Raw Flash Mode"
+      else
+        info.summary = "Hybrid Bootable ISO (#{info.iso_format}) • Direct Raw Flash Mode"
+      end
+      return Result[ImageInfo, String].ok(info)
+    end
+
+    info.kind = kind_standard_iso()
+    info.recommended_mode = "iso-fat32"
+    if info.distro_badge.len > 0
+      info.summary = "#{info.distro_badge} ISO (#{info.iso_format}) • GPT FAT32 Extract Mode"
+    else
+      info.summary = "Standard ISO (#{info.iso_format}) • GPT FAT32 Extract Mode"
+    end
+    return Result[ImageInfo, String].ok(info)
+  when .err(_)
+  end
+
+  info.kind = kind_raw_image()
+  info.recommended_mode = "raw"
+  info.summary = "Raw Disk Image • Direct Bit-for-Bit Flash Mode"
+  Result[ImageInfo, String].ok(info)
+end

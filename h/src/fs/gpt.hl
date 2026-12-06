@@ -1,0 +1,641 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Protective MBR and UEFI GPT writer, wiper, backup relocator, and parser.
+
+import "std/result"
+import "std/binary" as binary
+import "std/utf16" as utf16
+import "std/rand" as rand
+import "std/time" as time
+import "std/io"
+import "src/io/block" as block
+import "src/hash/crc32" as crc32
+
+struct PartRegion
+  offset: U64
+  size: U64
+end
+
+class GptPartition
+  type_guid: StaticArray[U8, 16]
+  unique_guid: StaticArray[U8, 16]
+  first_lba: U64
+  last_lba: U64
+  attributes: U64
+  name: String
+
+  def initialize(
+    @type_guid: StaticArray[U8, 16],
+    @unique_guid: StaticArray[U8, 16],
+    @first_lba: U64,
+    @last_lba: U64,
+    @attributes: U64,
+    @name: String
+  )
+  end
+end
+
+# EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (Microsoft mixed-endian on-disk layout).
+@[nogc]
+def gpt_type_basic_data() -> StaticArray[U8, 16]
+  g = StaticArray[U8, 16].zero()
+  g[0] = 0xA2
+  g[1] = 0xA0
+  g[2] = 0xD0
+  g[3] = 0xEB
+  g[4] = 0xE5
+  g[5] = 0xB9
+  g[6] = 0x33
+  g[7] = 0x44
+  g[8] = 0x87
+  g[9] = 0xC0
+  g[10] = 0x68
+  g[11] = 0xB6
+  g[12] = 0xB7
+  g[13] = 0x26
+  g[14] = 0x99
+  g[15] = 0xC7
+  g
+end
+
+# C12A7328-F81F-11D2-BA4B-00A0C93EC93B (EFI System Partition, mixed-endian layout).
+@[nogc]
+def gpt_type_efi() -> StaticArray[U8, 16]
+  g = StaticArray[U8, 16].zero()
+  g[0] = 0x28
+  g[1] = 0x73
+  g[2] = 0x2A
+  g[3] = 0xC1
+  g[4] = 0x1F
+  g[5] = 0xF8
+  g[6] = 0xD2
+  g[7] = 0x11
+  g[8] = 0xBA
+  g[9] = 0x4B
+  g[10] = 0x00
+  g[11] = 0xA0
+  g[12] = 0xC9
+  g[13] = 0x3E
+  g[14] = 0xC9
+  g[15] = 0x3B
+  g
+end
+
+@[nogc]
+def guid_is_zero(g: StaticArray[U8, 16]) -> Bool
+  i: Usize = 0
+  while i < 16
+    if g[i] != 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def guid_eq(a: StaticArray[U8, 16], b: StaticArray[U8, 16]) -> Bool
+  i: Usize = 0
+  while i < 16
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def new_random_guid() -> StaticArray[U8, 16]
+  g = StaticArray[U8, 16].zero()
+  _ = rand.fill_bytes(g.as_slice)
+  g[7] = (g[7] & 0x0F) | 0x40
+  g[8] = (g[8] & 0x3F) | 0x80
+  g
+end
+
+def push_hex_u8(out: ByteBuf, v: U8) -> Void
+  digits = "0123456789abcdef"
+  out.write_byte(digits[((v >> 4) & 0x0F).to_usize])
+  out.write_byte(digits[(v & 0x0F).to_usize])
+end
+
+def push_hex_u16(out: ByteBuf, v: U16) -> Void
+  push_hex_u8(out, ((v >> 8) & 0xFF).to_u8)
+  push_hex_u8(out, (v & 0xFF).to_u8)
+end
+
+def push_hex_u32(out: ByteBuf, v: U32) -> Void
+  push_hex_u16(out, ((v >> 16) & 0xFFFF).to_u16)
+  push_hex_u16(out, (v & 0xFFFF).to_u16)
+end
+
+def format_guid(g: StaticArray[U8, 16]) -> String
+  d1 = binary.get_u32_le(g.as_slice, 0)
+  d2 = binary.get_u16_le(g.as_slice, 4)
+  d3 = binary.get_u16_le(g.as_slice, 6)
+  out = ByteBuf.new()
+  push_hex_u32(out, d1)
+  out.write_byte(45)
+  push_hex_u16(out, d2)
+  out.write_byte(45)
+  push_hex_u16(out, d3)
+  out.write_byte(45)
+  push_hex_u8(out, g[8])
+  push_hex_u8(out, g[9])
+  out.write_byte(45)
+  i: Usize = 10
+  while i < 16
+    push_hex_u8(out, g[i])
+    i += 1
+  end
+  out.to_string()
+end
+
+def write_at_retry(dev: BlockDev, offset: I64, data: Slice[U8]) -> Result[Bool, String]
+  last_err = ""
+  attempt: I32 = 0
+  while attempt < 3
+    res = dev.write_all_at(data, offset)
+    match res
+    when .ok(n)
+      if n == data.len
+        return Result[Bool, String].ok(true)
+      end
+      last_err = "short write at offset #{offset}"
+    when .err(e)
+      last_err = e
+    end
+    if attempt < 2
+      time.sleep_ms((attempt + 1).to_i64 * 200)
+    end
+    attempt += 1
+  end
+  Result[Bool, String].err(last_err)
+end
+
+def build_gpt_header_sector(
+  sec: Usize,
+  my_lba: U64,
+  alt_lba: U64,
+  first_usable: U64,
+  last_usable: U64,
+  disk_guid: StaticArray[U8, 16],
+  part_entries_lba: U64,
+  num_entries: U32,
+  entry_size: U32,
+  entries_crc: U32
+) -> Slice[U8]
+  h = Heap.alloc_slice[U8](sec)
+  sig = "EFI PART"
+  i: Usize = 0
+  while i < 8
+    h[i] = sig[i]
+    i += 1
+  end
+  binary.put_u32_le(h, 8, 0x00010000)
+  binary.put_u32_le(h, 12, 92)
+  binary.put_u64_le(h, 24, my_lba)
+  binary.put_u64_le(h, 32, alt_lba)
+  binary.put_u64_le(h, 40, first_usable)
+  binary.put_u64_le(h, 48, last_usable)
+  i = 0
+  while i < 16
+    h[56 + i] = disk_guid[i]
+    i += 1
+  end
+  binary.put_u64_le(h, 72, part_entries_lba)
+  binary.put_u32_le(h, 80, num_entries)
+  binary.put_u32_le(h, 84, entry_size)
+  binary.put_u32_le(h, 88, entries_crc)
+  hdr_crc = crc32.checksum(h.slice(0, 92))
+  binary.put_u32_le(h, 16, hdr_crc)
+  h
+end
+
+def write_gpt_with_guid(
+  dev: BlockDev,
+  disk_size: U64,
+  sector_size_in: U32,
+  partitions: Array[GptPartition],
+  disk_guid: StaticArray[U8, 16]
+) -> Result[Bool, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: U64 = sector_size.to_u64
+  total_sectors = disk_size / sec
+  if total_sectors < 128
+    return Result[Bool, String].err("disk too small for GPT: #{disk_size} bytes")
+  end
+  if partitions.len > 128
+    return Result[Bool, String].err("too many GPT partitions: #{partitions.len}")
+  end
+
+  # 1. Protective MBR (LBA 0).
+  mbr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(mbr)
+  mbr[446 + 1] = 0x00
+  mbr[446 + 2] = 0x02
+  mbr[446 + 3] = 0x00
+  mbr[446 + 4] = 0xEE
+  mbr[446 + 5] = 0xFF
+  mbr[446 + 6] = 0xFF
+  mbr[446 + 7] = 0xFF
+  binary.put_u32_le(mbr, 454, 1)
+  mbr_sectors = total_sectors - 1
+  if mbr_sectors > 0xFFFFFFFF
+    mbr_sectors = 0xFFFFFFFF
+  end
+  binary.put_u32_le(mbr, 458, mbr_sectors.to_u32)
+  mbr[510] = 0x55
+  mbr[511] = 0xAA
+
+  # 2. Partition Entry Array (128 entries * 128 bytes = 16384 bytes).
+  num_entries: U32 = 128
+  entry_size: U32 = 128
+  entries_len: Usize = num_entries.to_usize * entry_size.to_usize
+  entries_bytes = Heap.alloc_slice[U8](entries_len)
+  defer Heap.free_slice(entries_bytes)
+
+  pi: Usize = 0
+  while pi < partitions.len
+    p = partitions[pi]
+    ug = p.unique_guid
+    if guid_is_zero(ug)
+      ug = new_random_guid()
+    end
+    eb = entries_bytes.slice(pi * entry_size.to_usize, (pi + 1) * entry_size.to_usize)
+    k: Usize = 0
+    while k < 16
+      eb[k] = p.type_guid[k]
+      eb[16 + k] = ug[k]
+      k += 1
+    end
+    binary.put_u64_le(eb, 32, p.first_lba)
+    binary.put_u64_le(eb, 40, p.last_lba)
+    binary.put_u64_le(eb, 48, p.attributes)
+    u16 = utf16.encode_units(p.name, false)
+    cnt = u16.len
+    if cnt > 36
+      cnt = 36
+    end
+    j: Usize = 0
+    while j < cnt
+      binary.put_u16_le(eb, 56 + j * 2, u16[j])
+      j += 1
+    end
+    pi += 1
+  end
+
+  entries_crc = crc32.checksum(entries_bytes)
+  entries_sectors = (entries_len.to_u64 + sec - 1) / sec
+  first_usable = 2 + entries_sectors
+  backup_entries_lba = total_sectors - 1 - entries_sectors
+  last_usable = backup_entries_lba - 1
+
+  pri_hdr = build_gpt_header_sector(
+    sec.to_usize, 1, total_sectors - 1, first_usable, last_usable,
+    disk_guid, 2, num_entries, entry_size, entries_crc
+  )
+  defer Heap.free_slice(pri_hdr)
+
+  bak_hdr = build_gpt_header_sector(
+    sec.to_usize, total_sectors - 1, 1, first_usable, last_usable,
+    disk_guid, backup_entries_lba, num_entries, entry_size, entries_crc
+  )
+  defer Heap.free_slice(bak_hdr)
+
+  _ = write_at_retry(dev, 0, mbr)?
+  _ = write_at_retry(dev, sec.to_i64, pri_hdr)?
+  _ = write_at_retry(dev, (2 * sec).to_i64, entries_bytes)?
+  _ = write_at_retry(dev, (backup_entries_lba * sec).to_i64, entries_bytes)?
+  _ = write_at_retry(dev, ((total_sectors - 1) * sec).to_i64, bak_hdr)?
+  Result[Bool, String].ok(true)
+end
+
+def write_gpt(
+  dev: BlockDev,
+  disk_size: U64,
+  sector_size: U32,
+  partitions: Array[GptPartition]
+) -> Result[Bool, String]
+  write_gpt_with_guid(dev, disk_size, sector_size, partitions, new_random_guid())
+end
+
+def write_single_partition_gpt(
+  dev: BlockDev,
+  disk_size: U64,
+  sector_size_in: U32,
+  type_guid: StaticArray[U8, 16],
+  name: String
+) -> Result[PartRegion, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: U64 = sector_size.to_u64
+  total_sectors = disk_size / sec
+  if total_sectors < 4096
+    return Result[PartRegion, String].err("disk too small for GPT (#{total_sectors} sectors)")
+  end
+
+  align_sectors: U64 = 1048576 / sec
+  if align_sectors < 34
+    align_sectors = 34
+  end
+  first_lba = align_sectors
+  last_usable = total_sectors - 34
+  last_lba = last_usable
+  if last_lba > first_lba + align_sectors
+    last_lba = (((last_lba + 1) / align_sectors) * align_sectors) - 1
+    if last_lba > last_usable
+      last_lba = last_usable
+    end
+  end
+
+  parts = Array[GptPartition].new()
+  parts.push(GptPartition.new(type_guid, new_random_guid(), first_lba, last_lba, 0, name))
+  _ = write_gpt(dev, disk_size, sector_size, parts)?
+  Result[PartRegion, String].ok(PartRegion.new(first_lba * sec, (last_lba - first_lba + 1) * sec))
+end
+
+def wipe_partition_tables(dev: BlockDev, disk_size: U64, sector_size_in: U32) -> Result[Bool, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: U64 = sector_size.to_u64
+  if disk_size < sec * 128
+    return Result[Bool, String].ok(true)
+  end
+  wipe_len: U64 = 1048576
+  if wipe_len * 2 > disk_size
+    wipe_len = (disk_size / 2 / sec) * sec
+  end
+  if wipe_len == 0
+    return Result[Bool, String].ok(true)
+  end
+  zeros = Heap.alloc_slice[U8](wipe_len.to_usize)
+  defer Heap.free_slice(zeros)
+  _ = write_at_retry(dev, 0, zeros)?
+  tail_off = (disk_size - wipe_len).to_i64
+  _ = write_at_retry(dev, tail_off, zeros)?
+  Result[Bool, String].ok(true)
+end
+
+def is_efi_part_sig(buf: Slice[U8]) -> Bool
+  if buf.len < 8
+    return false
+  end
+  sig = "EFI PART"
+  i: Usize = 0
+  while i < 8
+    if buf[i] != sig[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def relocate_backup_gpt(dev: BlockDev, disk_size: U64, sector_size_in: U32) -> Result[Bool, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: U64 = sector_size.to_u64
+  total_sectors = disk_size / sec
+  if total_sectors < 128
+    return Result[Bool, String].ok(false)
+  end
+
+  mbr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(mbr)
+  _ = dev.read_exact_at(mbr, 0)?
+
+  hdr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(hdr)
+  _ = dev.read_exact_at(hdr, sec.to_i64)?
+
+  if !is_efi_part_sig(hdr)
+    return Result[Bool, String].ok(false)
+  end
+
+  hdr_size = binary.get_u32_le(hdr, 12)
+  if hdr_size < 92 or hdr_size.to_u64 > sec
+    return Result[Bool, String].ok(false)
+  end
+
+  got_hdr_crc = binary.get_u32_le(hdr, 16)
+  hdr_chk = Heap.alloc_slice[U8](hdr_size.to_usize)
+  defer Heap.free_slice(hdr_chk)
+  ci: Usize = 0
+  while ci < hdr_size.to_usize
+    hdr_chk[ci] = hdr[ci]
+    ci += 1
+  end
+  binary.put_u32_le(hdr_chk, 16, 0)
+  if crc32.checksum(hdr_chk) != got_hdr_crc
+    return Result[Bool, String].ok(false)
+  end
+
+  my_lba = binary.get_u64_le(hdr, 24)
+  old_alt_lba = binary.get_u64_le(hdr, 32)
+  first_usable = binary.get_u64_le(hdr, 40)
+  old_last_usable = binary.get_u64_le(hdr, 48)
+  part_entries_lba = binary.get_u64_le(hdr, 72)
+  num_entries = binary.get_u32_le(hdr, 80)
+  entry_size = binary.get_u32_le(hdr, 84)
+  entries_crc = binary.get_u32_le(hdr, 88)
+
+  if my_lba != 1 or num_entries == 0 or entry_size < 128
+    return Result[Bool, String].ok(false)
+  end
+
+  new_alt_lba = total_sectors - 1
+  if old_alt_lba == new_alt_lba
+    return Result[Bool, String].ok(false)
+  end
+
+  entries_byte_len = num_entries.to_u64 * entry_size.to_u64
+  if entries_byte_len > 4 * 1024 * 1024
+    return Result[Bool, String].ok(false)
+  end
+  entries_sectors = (entries_byte_len + sec - 1) / sec
+  if new_alt_lba <= entries_sectors + 2
+    return Result[Bool, String].ok(false)
+  end
+  new_backup_entries_lba = new_alt_lba - entries_sectors
+  new_last_usable = new_backup_entries_lba - 1
+  if new_last_usable < old_last_usable or new_backup_entries_lba <= first_usable
+    return Result[Bool, String].ok(false)
+  end
+
+  padded_len = (entries_sectors * sec).to_usize
+  entries_padded = Heap.alloc_slice[U8](padded_len)
+  defer Heap.free_slice(entries_padded)
+  _ = dev.read_exact_at(entries_padded.slice(0, entries_byte_len.to_usize), (part_entries_lba * sec).to_i64)?
+  if crc32.checksum(entries_padded.slice(0, entries_byte_len.to_usize)) != entries_crc
+    return Result[Bool, String].ok(false)
+  end
+
+  max_part_last_lba: U64 = 0
+  ei: U32 = 0
+  while ei < num_entries
+    base = (ei.to_u64 * entry_size.to_u64).to_usize
+    all_zero = true
+    k: Usize = 0
+    while k < 16
+      if entries_padded[base + k] != 0
+        all_zero = false
+        break
+      end
+      k += 1
+    end
+    if !all_zero
+      p_last = binary.get_u64_le(entries_padded, base + 40)
+      if p_last > new_last_usable
+        return Result[Bool, String].ok(false)
+      end
+      if p_last > max_part_last_lba
+        max_part_last_lba = p_last
+      end
+    end
+    ei += 1
+  end
+
+  # Build updated Primary GPT header.
+  pri_hdr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(pri_hdr)
+  ci = 0
+  while ci < sec.to_usize
+    pri_hdr[ci] = hdr[ci]
+    ci += 1
+  end
+  binary.put_u64_le(pri_hdr, 32, new_alt_lba)
+  binary.put_u64_le(pri_hdr, 48, new_last_usable)
+  binary.put_u32_le(pri_hdr, 16, 0)
+  pri_crc = crc32.checksum(pri_hdr.slice(0, hdr_size.to_usize))
+  binary.put_u32_le(pri_hdr, 16, pri_crc)
+
+  # Build Backup GPT header at the physical end of the disk.
+  bak_hdr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(bak_hdr)
+  ci = 0
+  while ci < sec.to_usize
+    bak_hdr[ci] = pri_hdr[ci]
+    ci += 1
+  end
+  binary.put_u64_le(bak_hdr, 24, new_alt_lba)
+  binary.put_u64_le(bak_hdr, 32, 1)
+  binary.put_u64_le(bak_hdr, 72, new_backup_entries_lba)
+  binary.put_u32_le(bak_hdr, 16, 0)
+  bak_crc = crc32.checksum(bak_hdr.slice(0, hdr_size.to_usize))
+  binary.put_u32_le(bak_hdr, 16, bak_crc)
+
+  # Update Protective MBR (0xEE starting at LBA 1) sector count if present.
+  mbr_updated = false
+  if mbr[510] == 0x55 and mbr[511] == 0xAA
+    pmbr_sectors = total_sectors - 1
+    if pmbr_sectors > 0xFFFFFFFF
+      pmbr_sectors = 0xFFFFFFFF
+    end
+    p: Usize = 0
+    while p < 4
+      off = 446 + p * 16
+      part_type = mbr[off + 4]
+      start_lba = binary.get_u32_le(mbr, off + 8)
+      if part_type == 0xEE and start_lba == 1
+        binary.put_u32_le(mbr, off + 12, pmbr_sectors.to_u32)
+        mbr_updated = true
+      end
+      p += 1
+    end
+  end
+
+  _ = write_at_retry(dev, (new_backup_entries_lba * sec).to_i64, entries_padded)?
+  _ = write_at_retry(dev, (new_alt_lba * sec).to_i64, bak_hdr)?
+  _ = write_at_retry(dev, sec.to_i64, pri_hdr)?
+  if mbr_updated
+    _ = write_at_retry(dev, 0, mbr)?
+  end
+
+  if old_alt_lba > max_part_last_lba and old_alt_lba < new_backup_entries_lba
+    zero_sec = Heap.alloc_slice[U8](sec.to_usize)
+    defer Heap.free_slice(zero_sec)
+    _ = write_at_retry(dev, (old_alt_lba * sec).to_i64, zero_sec)
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+def parse_gpt_partitions(dev: BlockDev, total_size: I64, sector_size_in: U32) -> Result[Array[GptPartition], String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  sec: I64 = sector_size.to_i64
+  if total_size < sec * 4
+    return Result[Array[GptPartition], String].err("image too small for GPT")
+  end
+
+  hdr = Heap.alloc_slice[U8](sec.to_usize)
+  defer Heap.free_slice(hdr)
+  _ = dev.read_exact_at(hdr, sec)?
+  if !is_efi_part_sig(hdr)
+    return Result[Array[GptPartition], String].err("missing EFI PART signature")
+  end
+
+  part_entries_lba = binary.get_u64_le(hdr, 72)
+  num_entries = binary.get_u32_le(hdr, 80)
+  entry_size = binary.get_u32_le(hdr, 84)
+  if num_entries == 0 or entry_size < 128 or (num_entries.to_u64 * entry_size.to_u64) > 4 * 1024 * 1024
+    return Result[Array[GptPartition], String].err("invalid GPT partition array geometry")
+  end
+
+  table_off = part_entries_lba.to_i64 * sec
+  table_len = num_entries.to_i64 * entry_size.to_i64
+  if table_off < 0 or table_off + table_len > total_size
+    return Result[Array[GptPartition], String].err("GPT partition array exceeds image bounds")
+  end
+
+  buf = Heap.alloc_slice[U8](table_len.to_usize)
+  defer Heap.free_slice(buf)
+  _ = dev.read_exact_at(buf, table_off)?
+
+  out = Array[GptPartition].new()
+  i: U32 = 0
+  while i < num_entries
+    base = (i.to_u64 * entry_size.to_u64).to_usize
+    tg = StaticArray[U8, 16].zero()
+    ug = StaticArray[U8, 16].zero()
+    k: Usize = 0
+    while k < 16
+      tg[k] = buf[base + k]
+      ug[k] = buf[base + 16 + k]
+      k += 1
+    end
+    if !guid_is_zero(tg)
+      u16 = Array[U16].new()
+      j: Usize = 0
+      while j < 36
+        c = binary.get_u16_le(buf, base + 56 + j * 2)
+        if c == 0
+          break
+        end
+        u16.push(c)
+        j += 1
+      end
+      out.push(GptPartition.new(
+        tg,
+        ug,
+        binary.get_u64_le(buf, base + 32),
+        binary.get_u64_le(buf, base + 40),
+        binary.get_u64_le(buf, base + 48),
+        utf16.decode_units(u16.as_slice, true)
+      ))
+    end
+    i += 1
+  end
+  Result[Array[GptPartition], String].ok(out)
+end

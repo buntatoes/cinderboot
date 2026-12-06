@@ -1,0 +1,1000 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# RFC 1951 streaming DEFLATE inflate (stored, fixed Huffman, dynamic Huffman)
+# and fixed-Huffman LZ77 DEFLATE encoder.
+
+import "std/result"
+import "std/fs"
+
+const flate_win_size: Usize = 32768
+const flate_win_mask: Usize = 32767
+const flate_in_cap: Usize = 16384
+const flate_fast_bits: U32 = 9
+const flate_fast_size: Usize = 512
+
+@[nogc]
+def reverse_bits(code: U32, bits: U32) -> U32
+  rev: U32 = 0
+  c = code
+  i: U32 = 0
+  while i < bits
+    rev = (rev << 1) | (c & 1)
+    c = c >> 1
+    i += 1
+  end
+  rev
+end
+
+class HuffTree
+  counts: StaticArray[I32, 16]
+  symbols: StaticArray[U16, 288]
+  fast_sym: StaticArray[U16, 512]
+  fast_len: StaticArray[U8, 512]
+  max_bits: I32
+  num_syms: Usize
+
+  def initialize()
+    @counts = StaticArray[I32, 16].zero()
+    @symbols = StaticArray[U16, 288].zero()
+    @fast_sym = StaticArray[U16, 512].zero()
+    @fast_len = StaticArray[U8, 512].zero()
+    @max_bits = 0
+    @num_syms = 0
+  end
+
+  @[nogc]
+  def build(lengths: Slice[U8], count: Usize) -> Bool
+    i: Usize = 0
+    while i < 16
+      @counts[i] = 0
+      i += 1
+    end
+    i = 0
+    while i < flate_fast_size
+      @fast_sym[i] = 0
+      @fast_len[i] = 0
+      i += 1
+    end
+    @max_bits = 0
+    @num_syms = count
+
+    i = 0
+    while i < count
+      ln = lengths[i].to_i32
+      if ln < 0 or ln > 15
+        return false
+      end
+      if ln > 0
+        @counts[ln.to_usize] = @counts[ln.to_usize] + 1
+        if ln > @max_bits
+          @max_bits = ln
+        end
+      end
+      i += 1
+    end
+
+    if @max_bits == 0
+      return true
+    end
+
+    # Reject over-subscribed code lengths.
+    left: I32 = 1
+    bl: Usize = 1
+    while bl <= 15
+      left = (left << 1) - @counts[bl]
+      if left < 0
+        return false
+      end
+      bl += 1
+    end
+
+    offs = StaticArray[Usize, 16].zero()
+    next_code = StaticArray[U32, 16].zero()
+    code: U32 = 0
+    off: Usize = 0
+    bl = 1
+    while bl <= 15
+      offs[bl] = off
+      off += @counts[bl].to_usize
+      code = (code + @counts[bl - 1].to_u32) << 1
+      next_code[bl] = code
+      bl += 1
+    end
+
+    i = 0
+    while i < count
+      ln = lengths[i].to_usize
+      if ln > 0
+        pos = offs[ln]
+        @symbols[pos] = i.to_u16
+        offs[ln] = pos + 1
+
+        c = next_code[ln]
+        next_code[ln] = c + 1
+        if ln <= flate_fast_bits.to_usize
+          rev = reverse_bits(c, ln.to_u32).to_usize
+          one: U32 = 1
+          step = (one << ln.to_u32).to_usize
+          fill = rev
+          while fill < flate_fast_size
+            @fast_sym[fill] = i.to_u16
+            @fast_len[fill] = ln.to_u8
+            fill += step
+          end
+        end
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+class FlateReader
+  # Input backing: sequential File, bounded File range, or in-memory Slice[U8].
+  file: File?
+  use_read_at: Bool
+  file_off: I64
+  file_rem: I64
+  src_slice: Slice[U8]
+  src_pos: Usize
+  has_slice: Bool
+
+  in_buf: Slice[U8]
+  in_pos: Usize
+  in_len: Usize
+  in_eof: Bool
+
+  bit_buf: U64
+  bit_cnt: U32
+
+  # 32 KiB sliding ring window allocated off-GC heap.
+  win: Slice[U8]
+  win_pos: Usize
+  win_total: U64
+  freed: Bool
+
+  # Inflate state machine: 0=block_hdr, 1=stored, 2=huffman, 3=done.
+  state: I32
+  bfinal: Bool
+  stored_rem: Usize
+  copy_rem: Usize
+  copy_dist: Usize
+
+  lit_tree: HuffTree
+  dist_tree: HuffTree
+  len_base: StaticArray[U16, 29]
+  len_extra: StaticArray[U8, 29]
+  dist_base: StaticArray[U16, 30]
+  dist_extra: StaticArray[U8, 30]
+
+  def initialize(
+    @file: File?,
+    @use_read_at: Bool,
+    @file_off: I64,
+    @file_rem: I64,
+    @src_slice: Slice[U8],
+    @has_slice: Bool
+  )
+    @src_pos = 0
+    @in_buf = Heap.alloc_slice[U8](flate_in_cap)
+    @in_pos = 0
+    @in_len = 0
+    @in_eof = false
+    @bit_buf = 0
+    @bit_cnt = 0
+
+    @win = Heap.alloc_slice[U8](flate_win_size)
+    @win_pos = 0
+    @win_total = 0
+    @freed = false
+
+    @state = 0
+    @bfinal = false
+    @stored_rem = 0
+    @copy_rem = 0
+    @copy_dist = 0
+
+    @lit_tree = HuffTree.new()
+    @dist_tree = HuffTree.new()
+
+    @len_base = StaticArray[U16, 29].zero()
+    @len_extra = StaticArray[U8, 29].zero()
+    @dist_base = StaticArray[U16, 30].zero()
+    @dist_extra = StaticArray[U8, 30].zero()
+    self.init_tables()
+  end
+
+  @[nogc]
+  def init_tables() -> Void
+    @len_base[0] = 3
+    @len_base[1] = 4
+    @len_base[2] = 5
+    @len_base[3] = 6
+    @len_base[4] = 7
+    @len_base[5] = 8
+    @len_base[6] = 9
+    @len_base[7] = 10
+    @len_base[8] = 11
+    @len_base[9] = 13
+    @len_base[10] = 15
+    @len_base[11] = 17
+    @len_base[12] = 19
+    @len_base[13] = 23
+    @len_base[14] = 27
+    @len_base[15] = 31
+    @len_base[16] = 35
+    @len_base[17] = 43
+    @len_base[18] = 51
+    @len_base[19] = 59
+    @len_base[20] = 67
+    @len_base[21] = 83
+    @len_base[22] = 99
+    @len_base[23] = 115
+    @len_base[24] = 131
+    @len_base[25] = 163
+    @len_base[26] = 195
+    @len_base[27] = 227
+    @len_base[28] = 258
+
+    @len_extra[8] = 1
+    @len_extra[9] = 1
+    @len_extra[10] = 1
+    @len_extra[11] = 1
+    @len_extra[12] = 2
+    @len_extra[13] = 2
+    @len_extra[14] = 2
+    @len_extra[15] = 2
+    @len_extra[16] = 3
+    @len_extra[17] = 3
+    @len_extra[18] = 3
+    @len_extra[19] = 3
+    @len_extra[20] = 4
+    @len_extra[21] = 4
+    @len_extra[22] = 4
+    @len_extra[23] = 4
+    @len_extra[24] = 5
+    @len_extra[25] = 5
+    @len_extra[26] = 5
+    @len_extra[27] = 5
+
+    @dist_base[0] = 1
+    @dist_base[1] = 2
+    @dist_base[2] = 3
+    @dist_base[3] = 4
+    @dist_base[4] = 5
+    @dist_base[5] = 7
+    @dist_base[6] = 9
+    @dist_base[7] = 13
+    @dist_base[8] = 17
+    @dist_base[9] = 25
+    @dist_base[10] = 33
+    @dist_base[11] = 49
+    @dist_base[12] = 65
+    @dist_base[13] = 97
+    @dist_base[14] = 129
+    @dist_base[15] = 193
+    @dist_base[16] = 257
+    @dist_base[17] = 385
+    @dist_base[18] = 513
+    @dist_base[19] = 769
+    @dist_base[20] = 1025
+    @dist_base[21] = 1537
+    @dist_base[22] = 2049
+    @dist_base[23] = 3073
+    @dist_base[24] = 4097
+    @dist_base[25] = 6145
+    @dist_base[26] = 8193
+    @dist_base[27] = 12289
+    @dist_base[28] = 16385
+    @dist_base[29] = 24577
+
+    i: Usize = 4
+    while i < 30
+      @dist_extra[i] = ((i - 2) / 2).to_u8
+      i += 1
+    end
+  end
+
+  def reset_stream() -> Void
+    @bit_buf = 0
+    @bit_cnt = 0
+    @win_pos = 0
+    @win_total = 0
+    @state = 0
+    @bfinal = false
+    @stored_rem = 0
+    @copy_rem = 0
+    @copy_dist = 0
+  end
+
+  def close() -> Void
+    if !@freed
+      Heap.free_slice(@in_buf)
+      Heap.free_slice(@win)
+      @freed = true
+    end
+  end
+
+  def refill_input() -> Result[Bool, String]
+    if @in_pos < @in_len
+      return Result[Bool, String].ok(true)
+    end
+    if @in_eof
+      return Result[Bool, String].ok(false)
+    end
+    if @has_slice
+      if @src_pos >= @src_slice.len
+        @in_eof = true
+        return Result[Bool, String].ok(false)
+      end
+      rem = @src_slice.len - @src_pos
+      take = rem
+      if take > flate_in_cap
+        take = flate_in_cap
+      end
+      i: Usize = 0
+      while i < take
+        @in_buf[i] = @src_slice[@src_pos + i]
+        i += 1
+      end
+      @src_pos += take
+      @in_pos = 0
+      @in_len = take
+      return Result[Bool, String].ok(true)
+    end
+
+    f = @file
+    if f == nil
+      @in_eof = true
+      return Result[Bool, String].ok(false)
+    end
+    want = flate_in_cap
+    if @file_rem >= 0
+      if @file_rem == 0
+        @in_eof = true
+        return Result[Bool, String].ok(false)
+      end
+      if @file_rem.to_usize < want
+        want = @file_rem.to_usize
+      end
+    end
+    dst = @in_buf.slice(0, want)
+    n: Usize = 0
+    if @use_read_at
+      n = f.read_at(dst, @file_off)?
+      @file_off += n.to_i64
+    else
+      n = f.read(dst)?
+    end
+    if @file_rem >= 0
+      @file_rem -= n.to_i64
+    end
+    if n == 0
+      @in_eof = true
+      return Result[Bool, String].ok(false)
+    end
+    @in_pos = 0
+    @in_len = n
+    Result[Bool, String].ok(true)
+  end
+
+  def next_in_byte() -> Result[I32, String]
+    if @in_pos >= @in_len
+      ok = self.refill_input()?
+      if !ok
+        return Result[I32, String].ok(-1)
+      end
+    end
+    b = @in_buf[@in_pos].to_i32
+    @in_pos += 1
+    Result[I32, String].ok(b)
+  end
+
+  def ensure_bits(need: U32) -> Result[Bool, String]
+    while @bit_cnt < need
+      b = self.next_in_byte()?
+      if b < 0
+        return Result[Bool, String].ok(false)
+      end
+      @bit_buf = @bit_buf | (b.to_u64 << @bit_cnt.to_u64)
+      @bit_cnt += 8
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read_bits(n: U32) -> Result[U32, String]
+    if n == 0
+      return Result[U32, String].ok(0)
+    end
+    ok = self.ensure_bits(n)?
+    if !ok
+      return Result[U32, String].err("unexpected EOF in DEFLATE bitstream")
+    end
+    one: U64 = 1
+    mask = (one << n.to_u64) - 1
+    val = (@bit_buf & mask).to_u32
+    @bit_buf = @bit_buf >> n.to_u64
+    @bit_cnt -= n
+    Result[U32, String].ok(val)
+  end
+
+  def align_byte() -> Void
+    drop = @bit_cnt & 7
+    if drop > 0
+      @bit_buf = @bit_buf >> drop.to_u64
+      @bit_cnt -= drop
+    end
+  end
+
+  def pull_aligned_byte() -> Result[I32, String]
+    self.align_byte()
+    if @bit_cnt >= 8
+      b = (@bit_buf & 0xFF).to_i32
+      @bit_buf = @bit_buf >> 8
+      @bit_cnt -= 8
+      return Result[I32, String].ok(b)
+    end
+    self.next_in_byte()
+  end
+
+  def decode_huff(tree: HuffTree) -> Result[I32, String]
+    if tree.max_bits == 0
+      return Result[I32, String].err("DEFLATE empty Huffman tree")
+    end
+    while @bit_cnt < flate_fast_bits and @in_pos < @in_len
+      @bit_buf = @bit_buf | (@in_buf[@in_pos].to_u64 << @bit_cnt.to_u64)
+      @in_pos += 1
+      @bit_cnt += 8
+    end
+    if @bit_cnt > 0
+      idx = (@bit_buf & (flate_fast_size - 1).to_u64).to_usize
+      fl = tree.fast_len[idx].to_u32
+      if fl > 0 and fl <= @bit_cnt
+        sym = tree.fast_sym[idx].to_i32
+        @bit_buf = @bit_buf >> fl.to_u64
+        @bit_cnt -= fl
+        return Result[I32, String].ok(sym)
+      end
+    end
+
+    code: I32 = 0
+    first: I32 = 0
+    index: I32 = 0
+    bl: Usize = 1
+    while bl <= 15
+      b = self.read_bits(1)?
+      code = (code << 1) | b.to_i32
+      cnt = tree.counts[bl]
+      if code - cnt < first
+        return Result[I32, String].ok(tree.symbols[(index + (code - first)).to_usize].to_i32)
+      end
+      index += cnt
+      first = (first + cnt) << 1
+      bl += 1
+    end
+    Result[I32, String].err("invalid DEFLATE Huffman code")
+  end
+
+  def setup_fixed_trees() -> Result[Bool, String]
+    lit_lens = StaticArray[U8, 288].zero()
+    i: Usize = 0
+    while i <= 143
+      lit_lens[i] = 8
+      i += 1
+    end
+    while i <= 255
+      lit_lens[i] = 9
+      i += 1
+    end
+    while i <= 279
+      lit_lens[i] = 7
+      i += 1
+    end
+    while i <= 287
+      lit_lens[i] = 8
+      i += 1
+    end
+    dist_lens = StaticArray[U8, 32].zero()
+    i = 0
+    while i < 32
+      dist_lens[i] = 5
+      i += 1
+    end
+    if !@lit_tree.build(lit_lens.as_slice, 288)
+      return Result[Bool, String].err("failed to build fixed lit tree")
+    end
+    if !@dist_tree.build(dist_lens.as_slice, 32)
+      return Result[Bool, String].err("failed to build fixed dist tree")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def setup_dynamic_trees() -> Result[Bool, String]
+    hlit = (self.read_bits(5)? + 257).to_usize
+    hdist = (self.read_bits(5)? + 1).to_usize
+    hclen = (self.read_bits(4)? + 4).to_usize
+    if hlit > 286 or hdist > 30
+      return Result[Bool, String].err("invalid DEFLATE dynamic header counts")
+    end
+
+    order = StaticArray[U8, 19].zero()
+    order[0] = 16
+    order[1] = 17
+    order[2] = 18
+    order[3] = 0
+    order[4] = 8
+    order[5] = 7
+    order[6] = 9
+    order[7] = 6
+    order[8] = 10
+    order[9] = 5
+    order[10] = 11
+    order[11] = 4
+    order[12] = 12
+    order[13] = 3
+    order[14] = 13
+    order[15] = 2
+    order[16] = 14
+    order[17] = 1
+    order[18] = 15
+
+    cl_lens = StaticArray[U8, 19].zero()
+    i: Usize = 0
+    while i < hclen
+      cl_lens[order[i].to_usize] = self.read_bits(3)?.to_u8
+      i += 1
+    end
+    cl_tree = HuffTree.new()
+    if !cl_tree.build(cl_lens.as_slice, 19)
+      return Result[Bool, String].err("invalid DEFLATE code-length tree")
+    end
+
+    total = hlit + hdist
+    all_lens = StaticArray[U8, 320].zero()
+    idx: Usize = 0
+    while idx < total
+      sym = self.decode_huff(cl_tree)?
+      if sym < 16
+        all_lens[idx] = sym.to_u8
+        idx += 1
+      elsif sym == 16
+        if idx == 0
+          return Result[Bool, String].err("DEFLATE repeat code 16 at start")
+        end
+        rep = (self.read_bits(2)? + 3).to_usize
+        prev = all_lens[idx - 1]
+        if idx + rep > total
+          return Result[Bool, String].err("DEFLATE code length overflow (16)")
+        end
+        r: Usize = 0
+        while r < rep
+          all_lens[idx] = prev
+          idx += 1
+          r += 1
+        end
+      elsif sym == 17
+        rep = (self.read_bits(3)? + 3).to_usize
+        if idx + rep > total
+          return Result[Bool, String].err("DEFLATE code length overflow (17)")
+        end
+        r: Usize = 0
+        while r < rep
+          all_lens[idx] = 0
+          idx += 1
+          r += 1
+        end
+      elsif sym == 18
+        rep = (self.read_bits(7)? + 11).to_usize
+        if idx + rep > total
+          return Result[Bool, String].err("DEFLATE code length overflow (18)")
+        end
+        r: Usize = 0
+        while r < rep
+          all_lens[idx] = 0
+          idx += 1
+          r += 1
+        end
+      else
+        return Result[Bool, String].err("invalid DEFLATE code-length symbol #{sym}")
+      end
+    end
+
+    if !@lit_tree.build(all_lens.as_slice.slice(0, hlit), hlit)
+      return Result[Bool, String].err("invalid DEFLATE dynamic lit/len tree")
+    end
+    if !@dist_tree.build(all_lens.as_slice.slice(hlit, total), hdist)
+      return Result[Bool, String].err("invalid DEFLATE dynamic dist tree")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read_block_header() -> Result[Bool, String]
+    bf = self.read_bits(1)?
+    @bfinal = (bf != 0)
+    btype = self.read_bits(2)?
+    if btype == 0
+      b0 = self.pull_aligned_byte()?
+      b1 = self.pull_aligned_byte()?
+      b2 = self.pull_aligned_byte()?
+      b3 = self.pull_aligned_byte()?
+      if b0 < 0 or b1 < 0 or b2 < 0 or b3 < 0
+        return Result[Bool, String].err("unexpected EOF in stored DEFLATE block header")
+      end
+      len_v = b0.to_u32 | (b1.to_u32 << 8)
+      nlen_v = b2.to_u32 | (b3.to_u32 << 8)
+      if ((len_v ^ nlen_v) & 0xFFFF) != 0xFFFF
+        return Result[Bool, String].err("stored DEFLATE block LEN/NLEN mismatch")
+      end
+      @stored_rem = len_v.to_usize
+      @state = 1
+      return Result[Bool, String].ok(true)
+    elsif btype == 1
+      _ = self.setup_fixed_trees()?
+      @state = 2
+      return Result[Bool, String].ok(true)
+    elsif btype == 2
+      _ = self.setup_dynamic_trees()?
+      @state = 2
+      return Result[Bool, String].ok(true)
+    end
+    Result[Bool, String].err("invalid DEFLATE block type 3")
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @freed
+      return Result[Usize, String].err("FlateReader is closed")
+    end
+    if out.len == 0 or @state == 3
+      return Result[Usize, String].ok(0)
+    end
+
+    written: Usize = 0
+    while written < out.len and @state != 3
+      if @state == 0
+        _ = self.read_block_header()?
+        next
+      end
+
+      if @state == 1
+        while written < out.len and @stored_rem > 0
+          bv = self.pull_aligned_byte()?
+          if bv < 0
+            return Result[Usize, String].err("unexpected EOF in stored DEFLATE block")
+          end
+          b = bv.to_u8
+          out[written] = b
+          @win[@win_pos] = b
+          @win_pos = (@win_pos + 1) & flate_win_mask
+          @win_total += 1
+          written += 1
+          @stored_rem -= 1
+        end
+        if @stored_rem == 0
+          if @bfinal
+            @state = 3
+          else
+            @state = 0
+          end
+        end
+        next
+      end
+
+      if @state == 2
+        while written < out.len and @copy_rem > 0
+          src_idx = (@win_pos + flate_win_size - @copy_dist) & flate_win_mask
+          b = @win[src_idx]
+          out[written] = b
+          @win[@win_pos] = b
+          @win_pos = (@win_pos + 1) & flate_win_mask
+          @win_total += 1
+          written += 1
+          @copy_rem -= 1
+        end
+        if written >= out.len
+          break
+        end
+
+        sym = self.decode_huff(@lit_tree)?
+        if sym < 256
+          b = sym.to_u8
+          out[written] = b
+          @win[@win_pos] = b
+          @win_pos = (@win_pos + 1) & flate_win_mask
+          @win_total += 1
+          written += 1
+        elsif sym == 256
+          if @bfinal
+            @state = 3
+          else
+            @state = 0
+          end
+        elsif sym <= 285
+          lidx = (sym - 257).to_usize
+          mlen = @len_base[lidx].to_usize
+          lex = @len_extra[lidx].to_u32
+          if lex > 0
+            mlen += self.read_bits(lex)?.to_usize
+          end
+          dsym = self.decode_huff(@dist_tree)?
+          if dsym < 0 or dsym > 29
+            return Result[Usize, String].err("invalid DEFLATE distance code #{dsym}")
+          end
+          didx = dsym.to_usize
+          dist = @dist_base[didx].to_usize
+          dex = @dist_extra[didx].to_u32
+          if dex > 0
+            dist += self.read_bits(dex)?.to_usize
+          end
+          if dist == 0 or dist.to_u64 > @win_total or dist > flate_win_size
+            return Result[Usize, String].err("invalid DEFLATE back-reference distance #{dist}")
+          end
+          @copy_rem = mlen
+          @copy_dist = dist
+        else
+          return Result[Usize, String].err("invalid DEFLATE literal/length code #{sym}")
+        end
+      end
+    end
+
+    Result[Usize, String].ok(written)
+  end
+
+  def is_done() -> Bool
+    @state == 3
+  end
+end
+
+def from_file(file: File) -> FlateReader
+  empty = "".slice(0, 0)
+  FlateReader.new(file, false, 0, -1, empty, false)
+end
+
+def from_file_range(file: File, offset: I64, length: I64) -> FlateReader
+  empty = "".slice(0, 0)
+  FlateReader.new(file, true, offset, length, empty, false)
+end
+
+def from_slice(data: Slice[U8]) -> FlateReader
+  FlateReader.new(nil, false, 0, -1, data, true)
+end
+
+def decompress_slice(data: Slice[U8]) -> Result[Array[U8], String]
+  fr = from_slice(data)
+  defer fr.close()
+  out = Array[U8].new()
+  buf = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(buf)
+  while true
+    n = fr.read(buf)?
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      out.push(buf[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+# Fixed-Huffman LZ77 DEFLATE compressor (RFC 1951 block type 1).
+class BitWriter
+  out: Array[U8]
+  buf: U64
+  cnt: U32
+
+  def initialize()
+    @out = Array[U8].new()
+    @buf = 0
+    @cnt = 0
+  end
+
+  def put_bits(val: U32, n: U32) -> Void
+    @buf = @buf | (val.to_u64 << @cnt.to_u64)
+    @cnt += n
+    while @cnt >= 8
+      @out.push((@buf & 0xFF).to_u8)
+      @buf = @buf >> 8
+      @cnt -= 8
+    end
+  end
+
+  def put_fixed_lit(sym: U32) -> Void
+    if sym <= 143
+      self.put_bits(reverse_bits(48 + sym, 8), 8)
+    elsif sym <= 255
+      self.put_bits(reverse_bits(400 + (sym - 144), 9), 9)
+    elsif sym <= 279
+      self.put_bits(reverse_bits(sym - 256, 7), 7)
+    else
+      self.put_bits(reverse_bits(192 + (sym - 280), 8), 8)
+    end
+  end
+
+  def flush() -> Void
+    if @cnt > 0
+      @out.push((@buf & 0xFF).to_u8)
+      @buf = 0
+      @cnt = 0
+    end
+  end
+end
+
+@[nogc]
+def lz_hash3(b0: U8, b1: U8, b2: U8) -> Usize
+  v: U32 = b0.to_u32 | (b1.to_u32 << 8) | (b2.to_u32 << 16)
+  (((v * 0x1E35A7BD) >> 17) & 0x7FFF).to_usize
+end
+
+def compress_fixed(data: Slice[U8]) -> Array[U8]
+  bw = BitWriter.new()
+  # BFINAL=1, BTYPE=01 (fixed Huffman): LSB-first bits 1, 1, 0 -> value 3 in 3 bits.
+  bw.put_bits(3, 3)
+
+  len_base = StaticArray[U16, 29].zero()
+  len_extra = StaticArray[U8, 29].zero()
+  dist_base = StaticArray[U16, 30].zero()
+  dist_extra = StaticArray[U8, 30].zero()
+
+  len_base[0] = 3
+  len_base[1] = 4
+  len_base[2] = 5
+  len_base[3] = 6
+  len_base[4] = 7
+  len_base[5] = 8
+  len_base[6] = 9
+  len_base[7] = 10
+  len_base[8] = 11
+  len_base[9] = 13
+  len_base[10] = 15
+  len_base[11] = 17
+  len_base[12] = 19
+  len_base[13] = 23
+  len_base[14] = 27
+  len_base[15] = 31
+  len_base[16] = 35
+  len_base[17] = 43
+  len_base[18] = 51
+  len_base[19] = 59
+  len_base[20] = 67
+  len_base[21] = 83
+  len_base[22] = 99
+  len_base[23] = 115
+  len_base[24] = 131
+  len_base[25] = 163
+  len_base[26] = 195
+  len_base[27] = 227
+  len_base[28] = 258
+
+  ti: Usize = 8
+  while ti < 28
+    len_extra[ti] = ((ti - 4) / 4).to_u8
+    ti += 1
+  end
+
+  dist_base[0] = 1
+  dist_base[1] = 2
+  dist_base[2] = 3
+  dist_base[3] = 4
+  dist_base[4] = 5
+  dist_base[5] = 7
+  dist_base[6] = 9
+  dist_base[7] = 13
+  dist_base[8] = 17
+  dist_base[9] = 25
+  dist_base[10] = 33
+  dist_base[11] = 49
+  dist_base[12] = 65
+  dist_base[13] = 97
+  dist_base[14] = 129
+  dist_base[15] = 193
+  dist_base[16] = 257
+  dist_base[17] = 385
+  dist_base[18] = 513
+  dist_base[19] = 769
+  dist_base[20] = 1025
+  dist_base[21] = 1537
+  dist_base[22] = 2049
+  dist_base[23] = 3073
+  dist_base[24] = 4097
+  dist_base[25] = 6145
+  dist_base[26] = 8193
+  dist_base[27] = 12289
+  dist_base[28] = 16385
+  dist_base[29] = 24577
+
+  ti = 4
+  while ti < 30
+    dist_extra[ti] = ((ti - 2) / 2).to_u8
+    ti += 1
+  end
+
+  head = Heap.alloc_slice[I32](32768)
+  defer Heap.free_slice(head)
+  hi: Usize = 0
+  while hi < 32768
+    head[hi] = -1
+    hi += 1
+  end
+
+  pos: Usize = 0
+  n = data.len
+  while pos < n
+    best_len: Usize = 0
+    best_dist: Usize = 0
+    if pos + 3 <= n
+      h = lz_hash3(data[pos], data[pos + 1], data[pos + 2])
+      cand = head[h]
+      head[h] = pos.to_i32
+      if cand >= 0
+        cpos = cand.to_usize
+        dist = pos - cpos
+        if dist >= 1 and dist <= flate_win_size
+          max_m = n - pos
+          if max_m > 258
+            max_m = 258
+          end
+          ml: Usize = 0
+          while ml < max_m and data[cpos + ml] == data[pos + ml]
+            ml += 1
+          end
+          if ml >= 3
+            best_len = ml
+            best_dist = dist
+          end
+        end
+      end
+    end
+
+    if best_len >= 3
+      lidx: Usize = 28
+      if best_len < 258
+        li: Usize = 0
+        while li < 28
+          if best_len >= len_base[li].to_usize and best_len < len_base[li + 1].to_usize
+            lidx = li
+            break
+          end
+          li += 1
+        end
+      end
+      bw.put_fixed_lit((257 + lidx).to_u32)
+      lex = len_extra[lidx].to_u32
+      if lex > 0
+        bw.put_bits((best_len - len_base[lidx].to_usize).to_u32, lex)
+      end
+
+      didx: Usize = 29
+      di: Usize = 0
+      while di < 29
+        if best_dist >= dist_base[di].to_usize and best_dist < dist_base[di + 1].to_usize
+          didx = di
+          break
+        end
+        di += 1
+      end
+      bw.put_bits(reverse_bits(didx.to_u32, 5), 5)
+      dex = dist_extra[didx].to_u32
+      if dex > 0
+        bw.put_bits((best_dist - dist_base[didx].to_usize).to_u32, dex)
+      end
+
+      # Index intermediate positions for stronger match chaining.
+      step: Usize = 1
+      while step < best_len and pos + step + 3 <= n
+        sh = lz_hash3(data[pos + step], data[pos + step + 1], data[pos + step + 2])
+        head[sh] = (pos + step).to_i32
+        step += 1
+      end
+      pos += best_len
+    else
+      bw.put_fixed_lit(data[pos].to_u32)
+      pos += 1
+    end
+  end
+
+  # End-of-block symbol 256.
+  bw.put_fixed_lit(256)
+  bw.flush()
+  bw.out
+end

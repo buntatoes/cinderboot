@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Cross-platform privilege elevation (Linux pkexec/sudo and Windows UAC ShellExecuteExW runas)
+# with structured JSON-line progress streaming and graceful cancel propagation.
+
+import "std/result"
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as process
+import "std/rand" as rand
+import "std/time" as time
+import "std/thread" as thread
+import "std/io"
+import "std/str" as str
+import "src/device/device" as device
+import "src/flash/job" as job
+import "src/flash/execute" as flash_exec
+
+extern "C" def cb_win_shell_execute_runas(exe: Ptr[U8], params: Ptr[U8], dir: Ptr[U8]) -> I64
+extern "C" def cb_win_wait_process(hproc: I64, timeout_ms: U32) -> I32
+extern "C" def cb_win_get_exit_code(hproc: I64) -> I32
+extern "C" def cb_win_terminate_process(hproc: I64, code: U32) -> I32
+extern "C" def cb_win_close_handle(h: I64) -> I32
+
+class JobTempFiles
+  dir: String
+  spec_path: String
+  cancel_path: String
+
+  def initialize(@dir: String, @spec_path: String, @cancel_path: String)
+  end
+
+  def cleanup() -> Void
+    if @dir.len > 0
+      _ = fs.remove_all(@dir)
+    end
+  end
+
+  def trigger_cancel() -> Void
+    if @cancel_path.len > 0
+      _ = fs.write_file(@cancel_path, "cancel\n")
+    end
+  end
+end
+
+def prepare_job_temp_files(spec: JobSpec) -> Result[JobTempFiles, String]
+  tok = rand.hex_token(8)?
+  dir = path.join(fs.temp_dir(), "cinderboot-job-#{tok}")
+  if !fs.mkdir_all(dir)
+    return Result[JobTempFiles, String].err("cannot create temp job dir '#{dir}'")
+  end
+  _ = fs.chmod(dir, 448)
+  spec_path = path.join(dir, "spec.json")
+  json_txt = "#{job.job_spec_to_json_str(spec)}\n"
+  if !fs.write_file(spec_path, json_txt)
+    _ = fs.remove_all(dir)
+    return Result[JobTempFiles, String].err("cannot write job spec '#{spec_path}'")
+  end
+  _ = fs.chmod(spec_path, 384)
+  Result[JobTempFiles, String].ok(JobTempFiles.new(dir, spec_path, path.join(dir, "cancel")))
+end
+
+class StringBox
+  mtx: Mutex
+  val: String
+
+  def initialize()
+    @mtx = Mutex.new()
+    @val = ""
+  end
+
+  def append_line(ln: String) -> Void
+    @mtx.lock()
+    if @val.len > 0
+      @val = "#{@val}\n#{ln}"
+    else
+      @val = ln
+    end
+    @mtx.unlock()
+  end
+
+  def get() -> String
+    @mtx.lock()
+    s = @val
+    @mtx.unlock()
+    s
+  end
+end
+
+class BoolBox
+  mtx: Mutex
+  val: Bool
+
+  def initialize(@val: Bool = false)
+    @mtx = Mutex.new()
+  end
+
+  def set(v: Bool) -> Void
+    @mtx.lock()
+    @val = v
+    @mtx.unlock()
+  end
+
+  def get() -> Bool
+    @mtx.lock()
+    v = @val
+    @mtx.unlock()
+    v
+  end
+end
+
+def is_elevated() -> Bool
+  device.is_elevated()
+end
+
+def run_flash_linux(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bool, String]
+  self_exe = device.self_executable()?
+  tmp = prepare_job_temp_files(spec)?
+  defer tmp.cleanup()
+
+  prog = ""
+  pk = process.look_path("pkexec")
+  if pk != nil
+    prog = pk
+  else
+    su = process.look_path("sudo")
+    if su != nil
+      prog = su
+    else
+      return Result[Bool, String].err("neither pkexec nor sudo was found; run cinderboot with root privileges")
+    end
+  end
+
+  argv = Array[String].new()
+  argv.push(self_exe)
+  argv.push("worker")
+  argv.push("--spec")
+  argv.push(tmp.spec_path)
+  argv.push("--cancel")
+  argv.push(tmp.cancel_path)
+
+  child = process.spawn_piped(prog, argv)?
+  done_box = BoolBox.new(false)
+  stderr_box = StringBox.new()
+
+  # Cancel propagation thread: writes cancel sentinel + closes stdin EOF, then SIGTERM after 4s.
+  cancel_thr = thread.spawn(fn() -> Void do
+    while !done_box.get()
+      if cancel.is_cancelled()
+        tmp.trigger_cancel()
+        child.stdin.close()
+        waited: I32 = 0
+        while waited < 40 and !done_box.get()
+          time.sleep_ms(100)
+          waited += 1
+        end
+        if !done_box.get()
+          _ = child.kill(15)
+        end
+        return
+      end
+      time.sleep_ms(50)
+    end
+    child.stdin.close()
+  end)
+
+  # Drain stderr concurrently so pkexec/worker cannot fill the 64 KiB pipe buffer.
+  err_thr = thread.spawn(fn() -> Void do
+    er = BufReader.new(child.stderr, 4096)
+    defer er.close()
+    while true
+      lr = er.read_line()
+      match lr
+      when .ok(line_opt)
+        if line_opt == nil
+          break
+        end
+        stderr_box.append_line(line_opt)
+      when .err(_)
+        break
+      end
+    end
+  end)
+
+  # Read JSON-line ProgressEvents from worker stdout.
+  worker_err = ""
+  out_r = BufReader.new(child.stdout, 16384)
+  while true
+    lr = out_r.read_line()
+    match lr
+    when .ok(line_opt)
+      if line_opt == nil
+        break
+      end
+      trimmed = str.trim(line_opt)
+      if trimmed.len > 0
+        ev_res = job.parse_progress_event(trimmed)
+        match ev_res
+        when .ok(ev)
+          if ev.error_msg.len > 0
+            worker_err = ev.error_msg
+          end
+          sink.emit(ev)
+        when .err(_)
+        end
+      end
+    when .err(_)
+      break
+    end
+  end
+  out_r.close()
+
+  done_box.set(true)
+  _ = err_thr.join()
+  _ = cancel_thr.join()
+  child.close_pipes()
+  wait_res = child.wait()
+
+  if cancel.is_cancelled()
+    return Result[Bool, String].err("operation cancelled")
+  end
+  if worker_err.len > 0
+    return Result[Bool, String].err(worker_err)
+  end
+  match wait_res
+  when .ok(code)
+    if code != 0
+      stxt = stderr_box.get()
+      if stxt.len > 0
+        return Result[Bool, String].err("elevated flash failed: #{stxt}")
+      end
+      return Result[Bool, String].err("elevated flash cancelled or failed (exit #{code})")
+    end
+  when .err(we)
+    return Result[Bool, String].err("elevated flash wait failed: #{we}")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def tail_events_file(events_path: String, offset: I64, sink: ProgressSink, err_out: StringBox) -> I64
+  f_res = fs.open_read(events_path)
+  match f_res
+  when .ok(f)
+    defer f.close()
+    sz_res = f.size()
+    match sz_res
+    when .ok(sz)
+      if sz <= offset
+        return offset
+      end
+      rem = (sz - offset).to_usize
+      buf = Heap.alloc_slice[U8](rem)
+      defer Heap.free_slice(buf)
+      r_res = f.read_at(buf, offset)
+      match r_res
+      when .ok(n)
+        if n == 0
+          return offset
+        end
+        cur_start: Usize = 0
+        new_off = offset
+        i: Usize = 0
+        while i < n
+          if buf[i] == 10
+            line = str.trim(buf.slice(cur_start, i).to_string)
+            new_off = offset + (i + 1).to_i64
+            cur_start = i + 1
+            if line.len > 0
+              match job.parse_progress_event(line)
+              when .ok(ev)
+                if ev.error_msg.len > 0
+                  err_out.append_line(ev.error_msg)
+                end
+                sink.emit(ev)
+              when .err(_)
+              end
+            end
+          end
+          i += 1
+        end
+        return new_off
+      when .err(_)
+        return offset
+      end
+    when .err(_)
+      return offset
+    end
+  when .err(_)
+    return offset
+  end
+  offset
+end
+
+def run_flash_windows(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bool, String]
+  self_exe = device.self_executable()?
+  tmp = prepare_job_temp_files(spec)?
+  defer tmp.cleanup()
+
+  events_path = path.join(tmp.dir, "events.jsonl")
+  if !fs.write_file(events_path, "")
+    return Result[Bool, String].err("cannot create worker events file '#{events_path}'")
+  end
+
+  params = "worker --spec \"#{tmp.spec_path}\" --events \"#{events_path}\" --cancel \"#{tmp.cancel_path}\""
+  dir = path.dirname(self_exe)
+  hproc = cb_win_shell_execute_runas(self_exe.cstr, params.cstr, dir.cstr)
+  if hproc <= 0
+    return Result[Bool, String].err("UAC elevation cancelled or failed (err #{0 - hproc})")
+  end
+  defer cb_win_close_handle(hproc)
+
+  offset: I64 = 0
+  err_box = StringBox.new()
+
+  while true
+    if cancel.is_cancelled()
+      tmp.trigger_cancel()
+      w = cb_win_wait_process(hproc, 3000)
+      if w != 1
+        _ = cb_win_terminate_process(hproc, 1)
+      end
+      offset = tail_events_file(events_path, offset, sink, err_box)
+      return Result[Bool, String].err("operation cancelled")
+    end
+    offset = tail_events_file(events_path, offset, sink, err_box)
+    st = cb_win_wait_process(hproc, 0)
+    if st == 1
+      offset = tail_events_file(events_path, offset, sink, err_box)
+      werr = err_box.get()
+      if werr.len > 0
+        return Result[Bool, String].err(werr)
+      end
+      code = cb_win_get_exit_code(hproc)
+      if code != 0
+        return Result[Bool, String].err("elevated flash worker exited with code #{code}")
+      end
+      return Result[Bool, String].ok(true)
+    end
+    time.sleep_ms(150)
+  end
+  Result[Bool, String].ok(true)
+end
+
+def run_flash(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bool, String]
+  if is_elevated()
+    return flash_exec.execute(cancel, spec, sink)
+  end
+  if device.is_windows()
+    return run_flash_windows(cancel, spec, sink)
+  end
+  run_flash_linux(cancel, spec, sink)
+end

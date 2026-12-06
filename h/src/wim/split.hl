@@ -1,0 +1,508 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Lossless Microsoft WIM splitter (install.wim -> spanned install.swm / install2.swm ...).
+
+import "std/result"
+import "std/binary" as binary
+import "src/io/block" as block
+
+const wim_header_size: Usize = 208
+const wim_res_entry_size: Usize = 50
+const flag_header_spanned: U32 = 0x00000008
+const res_flag_metadata: U8 = 0x02
+const wim_version_solid: U32 = 0x00000E00
+
+@[nogc]
+def default_max_part_size() -> U64
+  # 3800 MiB leaves headroom under the FAT32 4 GiB file size limit.
+  3984588800
+end
+
+@[nogc]
+def header_size() -> Usize
+  wim_header_size
+end
+
+@[nogc]
+def res_entry_size() -> Usize
+  wim_res_entry_size
+end
+
+struct ResHdrShort
+  size: U64
+  flags: U8
+  offset: U64
+  original_size: U64
+end
+
+def zero_res_hdr() -> ResHdrShort
+  ResHdrShort.new(0, 0, 0, 0)
+end
+
+@[nogc]
+def parse_res_hdr_short(b: Slice[U8]) -> ResHdrShort
+  sz: U64 = 0
+  i: Usize = 0
+  while i < 7
+    sz = sz | (b[i].to_u64 << (i.to_u64 * 8))
+    i += 1
+  end
+  ResHdrShort.new(
+    sz,
+    b[7],
+    binary.get_u64_le(b, 8),
+    binary.get_u64_le(b, 16)
+  )
+end
+
+@[nogc]
+def encode_res_hdr_short(b: Slice[U8], r: ResHdrShort) -> Void
+  i: Usize = 0
+  while i < 7
+    b[i] = ((r.size >> (i.to_u64 * 8)) & 0xFF).to_u8
+    i += 1
+  end
+  b[7] = r.flags
+  binary.put_u64_le(b, 8, r.offset)
+  binary.put_u64_le(b, 16, r.original_size)
+end
+
+class LookupEntry
+  res: ResHdrShort
+  part_number: U16
+  ref_count: U32
+  hash: StaticArray[U8, 20]
+
+  def initialize(@res: ResHdrShort, @part_number: U16, @ref_count: U32, @hash: StaticArray[U8, 20])
+  end
+end
+
+class WimHeader
+  raw: StaticArray[U8, 208]
+  version: U32
+  flags: U32
+  compression_size: U32
+  guid: StaticArray[U8, 16]
+  part_number: U16
+  total_parts: U16
+  image_count: U32
+  offset_table: ResHdrShort
+  xml_data: ResHdrShort
+  boot_metadata: ResHdrShort
+  boot_index: U32
+  integrity: ResHdrShort
+
+  def initialize()
+    @raw = StaticArray[U8, 208].zero()
+    @version = 0
+    @flags = 0
+    @compression_size = 0
+    @guid = StaticArray[U8, 16].zero()
+    @part_number = 0
+    @total_parts = 0
+    @image_count = 0
+    @offset_table = zero_res_hdr()
+    @xml_data = zero_res_hdr()
+    @boot_metadata = zero_res_hdr()
+    @boot_index = 0
+    @integrity = zero_res_hdr()
+  end
+
+  def encode_part_header(
+    part_num: U16,
+    total_parts: U16,
+    table_res: ResHdrShort,
+    xml_res: ResHdrShort,
+    boot_meta_res: ResHdrShort,
+    boot_idx: U32
+  ) -> StaticArray[U8, 208]
+    out = StaticArray[U8, 208].zero()
+    i: Usize = 0
+    while i < wim_header_size
+      out[i] = @raw[i]
+      i += 1
+    end
+    binary.put_u32_le(out.as_slice, 16, @flags | flag_header_spanned)
+    binary.put_u16_le(out.as_slice, 40, part_num)
+    binary.put_u16_le(out.as_slice, 42, total_parts)
+    encode_res_hdr_short(out.as_slice.slice(48, 72), table_res)
+    encode_res_hdr_short(out.as_slice.slice(72, 96), xml_res)
+    encode_res_hdr_short(out.as_slice.slice(96, 120), boot_meta_res)
+    binary.put_u32_le(out.as_slice, 120, boot_idx)
+    encode_res_hdr_short(out.as_slice.slice(124, 148), zero_res_hdr())
+    out
+  end
+end
+
+def is_wim_magic(b: Slice[U8]) -> Bool
+  if b.len < 8
+    return false
+  end
+  b[0] == 77 and b[1] == 83 and b[2] == 87 and b[3] == 73 and b[4] == 77 and b[5] == 0 and b[6] == 0 and b[7] == 0
+end
+
+def parse_header(src: BlockDev) -> Result[WimHeader, String]
+  h = WimHeader.new()
+  _ = src.read_exact_at(h.raw.as_slice, 0)?
+  if !is_wim_magic(h.raw.as_slice)
+    return Result[WimHeader, String].err("not a valid Microsoft WIM archive")
+  end
+  cb_size = binary.get_u32_le(h.raw.as_slice, 8)
+  if cb_size < wim_header_size.to_u32
+    return Result[WimHeader, String].err("not a valid Microsoft WIM archive: header size #{cb_size}")
+  end
+  h.version = binary.get_u32_le(h.raw.as_slice, 12)
+  h.flags = binary.get_u32_le(h.raw.as_slice, 16)
+  h.compression_size = binary.get_u32_le(h.raw.as_slice, 20)
+  i: Usize = 0
+  while i < 16
+    h.guid[i] = h.raw[24 + i]
+    i += 1
+  end
+  h.part_number = binary.get_u16_le(h.raw.as_slice, 40)
+  h.total_parts = binary.get_u16_le(h.raw.as_slice, 42)
+  h.image_count = binary.get_u32_le(h.raw.as_slice, 44)
+  h.offset_table = parse_res_hdr_short(h.raw.as_slice.slice(48, 72))
+  h.xml_data = parse_res_hdr_short(h.raw.as_slice.slice(72, 96))
+  h.boot_metadata = parse_res_hdr_short(h.raw.as_slice.slice(96, 120))
+  h.boot_index = binary.get_u32_le(h.raw.as_slice, 120)
+  h.integrity = parse_res_hdr_short(h.raw.as_slice.slice(124, 148))
+  Result[WimHeader, String].ok(h)
+end
+
+class PlannedEntry
+  src_offset: U64
+  new_entry: LookupEntry
+
+  def initialize(@src_offset: U64, @new_entry: LookupEntry)
+  end
+end
+
+class PartSpec
+  part_number: U16
+  total_parts: U16
+  total_size: U64
+  entries: Array[PlannedEntry]
+  boot_meta: ResHdrShort
+  boot_index: U32
+  table_res: ResHdrShort
+  xml_res: ResHdrShort
+
+  def initialize(@part_number: U16)
+    @total_parts = 0
+    @total_size = 0
+    @entries = Array[PlannedEntry].new()
+    @boot_meta = zero_res_hdr()
+    @boot_index = 0
+    @table_res = zero_res_hdr()
+    @xml_res = zero_res_hdr()
+  end
+
+  def finalize_spec(data_end: U64, xml_len: U64, src_xml: ResHdrShort) -> Void
+    table_bytes = @entries.len.to_u64 * wim_res_entry_size.to_u64
+    @table_res = ResHdrShort.new(table_bytes, 0, data_end, table_bytes)
+    xml_off = data_end + table_bytes
+    if xml_len > 0
+      @xml_res = ResHdrShort.new(xml_len, src_xml.flags, xml_off, src_xml.original_size)
+    end
+    @total_size = xml_off + xml_len
+  end
+end
+
+# Pull-based sequential reader for one planned .swm part with exact up-front total_size.
+class WimPartReader
+  src: BlockDev
+  spec: PartSpec
+  part_hdr: StaticArray[U8, 208]
+  part_table: Array[U8]
+  xml_raw: Array[U8]
+
+  # State: 0=header, 1=resources, 2=table, 3=xml, 4=eof
+  state: I32
+  hdr_pos: Usize
+  ent_idx: Usize
+  ent_off: U64
+  tbl_pos: Usize
+  xml_pos: Usize
+
+  def initialize(@src: BlockDev, hdr: WimHeader, @spec: PartSpec, @xml_raw: Array[U8])
+    @part_hdr = hdr.encode_part_header(
+      @spec.part_number,
+      @spec.total_parts,
+      @spec.table_res,
+      @spec.xml_res,
+      @spec.boot_meta,
+      @spec.boot_index
+    )
+    @part_table = Array[U8].new()
+    eb = StaticArray[U8, 50].zero()
+    i: Usize = 0
+    while i < @spec.entries.len
+      pe = @spec.entries[i]
+      encode_res_hdr_short(eb.as_slice.slice(0, 24), pe.new_entry.res)
+      binary.put_u16_le(eb.as_slice, 24, pe.new_entry.part_number)
+      binary.put_u32_le(eb.as_slice, 26, pe.new_entry.ref_count)
+      k: Usize = 0
+      while k < 20
+        eb[30 + k] = pe.new_entry.hash[k]
+        k += 1
+      end
+      j: Usize = 0
+      while j < wim_res_entry_size
+        @part_table.push(eb[j])
+        j += 1
+      end
+      i += 1
+    end
+
+    @state = 0
+    @hdr_pos = 0
+    @ent_idx = 0
+    @ent_off = 0
+    @tbl_pos = 0
+    @xml_pos = 0
+  end
+
+  def exact_size() -> U64
+    @spec.total_size
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if out.len == 0 or @state == 4
+      return Result[Usize, String].ok(0)
+    end
+    written: Usize = 0
+    while written < out.len and @state != 4
+      if @state == 0
+        rem = wim_header_size - @hdr_pos
+        take = out.len - written
+        if rem < take
+          take = rem
+        end
+        i: Usize = 0
+        while i < take
+          out[written + i] = @part_hdr[@hdr_pos + i]
+          i += 1
+        end
+        @hdr_pos += take
+        written += take
+        if @hdr_pos >= wim_header_size
+          @state = 1
+        end
+        next
+      end
+
+      if @state == 1
+        if @ent_idx >= @spec.entries.len
+          @state = 2
+          next
+        end
+        pe = @spec.entries[@ent_idx]
+        rem64 = pe.new_entry.res.size - @ent_off
+        if rem64 == 0
+          @ent_idx += 1
+          @ent_off = 0
+          next
+        end
+        want = out.len - written
+        if rem64 < want.to_u64
+          want = rem64.to_usize
+        end
+        src_pos = (pe.src_offset + @ent_off).to_i64
+        n = @src.read_at(out.slice(written, written + want), src_pos)?
+        if n == 0
+          return Result[Usize, String].err("unexpected EOF reading WIM resource at offset #{src_pos}")
+        end
+        @ent_off += n.to_u64
+        written += n
+        if @ent_off >= pe.new_entry.res.size
+          @ent_idx += 1
+          @ent_off = 0
+        end
+        next
+      end
+
+      if @state == 2
+        if @tbl_pos >= @part_table.len
+          @state = 3
+          next
+        end
+        rem = @part_table.len - @tbl_pos
+        take = out.len - written
+        if rem < take
+          take = rem
+        end
+        i: Usize = 0
+        while i < take
+          out[written + i] = @part_table[@tbl_pos + i]
+          i += 1
+        end
+        @tbl_pos += take
+        written += take
+        if @tbl_pos >= @part_table.len
+          @state = 3
+        end
+        next
+      end
+
+      if @state == 3
+        if @xml_pos >= @xml_raw.len
+          @state = 4
+          next
+        end
+        rem = @xml_raw.len - @xml_pos
+        take = out.len - written
+        if rem < take
+          take = rem
+        end
+        i: Usize = 0
+        while i < take
+          out[written + i] = @xml_raw[@xml_pos + i]
+          i += 1
+        end
+        @xml_pos += take
+        written += take
+        if @xml_pos >= @xml_raw.len
+          @state = 4
+        end
+      end
+    end
+    Result[Usize, String].ok(written)
+  end
+end
+
+class WimSplitPlan
+  src: BlockDev
+  hdr: WimHeader
+  xml_raw: Array[U8]
+  parts: Array[PartSpec]
+
+  def initialize(@src: BlockDev, @hdr: WimHeader, @xml_raw: Array[U8], @parts: Array[PartSpec])
+  end
+
+  def total_parts() -> U16
+    @parts.len.to_u16
+  end
+
+  def open_part(idx: Usize) -> WimPartReader
+    WimPartReader.new(@src, @hdr, @parts[idx], @xml_raw)
+  end
+end
+
+def add_entry_to_part(p: PartSpec, off: U64, ent: LookupEntry, hdr: WimHeader) -> U64
+  src_off = ent.res.offset
+  new_res = ResHdrShort.new(ent.res.size, ent.res.flags, off, ent.res.original_size)
+  ne = LookupEntry.new(new_res, p.part_number, ent.ref_count, ent.hash)
+  p.entries.push(PlannedEntry.new(src_off, ne))
+  if p.part_number == 1 and hdr.boot_metadata.size > 0 and src_off == hdr.boot_metadata.offset
+    p.boot_meta = new_res
+    p.boot_index = hdr.boot_index
+  end
+  off + ent.res.size
+end
+
+def plan_split(src: BlockDev, max_part_bytes_in: U64) -> Result[WimSplitPlan, String]
+  max_part_bytes = max_part_bytes_in
+  if max_part_bytes == 0
+    max_part_bytes = default_max_part_size()
+  end
+  if max_part_bytes < 65536
+    return Result[WimSplitPlan, String].err("maxPartBytes too small: #{max_part_bytes}")
+  end
+
+  hdr = parse_header(src)?
+  if hdr.version == wim_version_solid
+    return Result[WimSplitPlan, String].err("solid ESD archive exceeds 4 GiB and cannot be losslessly split without recompression")
+  end
+  if hdr.offset_table.size == 0 or (hdr.offset_table.size % wim_res_entry_size.to_u64) != 0
+    return Result[WimSplitPlan, String].err("not a valid Microsoft WIM archive: invalid lookup table size #{hdr.offset_table.size}")
+  end
+
+  tbl_sz = hdr.offset_table.size.to_usize
+  table_raw = Heap.alloc_slice[U8](tbl_sz)
+  defer Heap.free_slice(table_raw)
+  _ = src.read_exact_at(table_raw, hdr.offset_table.offset.to_i64)?
+
+  xml_raw = Array[U8].new()
+  if hdr.xml_data.size > 0
+    xsz = hdr.xml_data.size.to_usize
+    xbuf = Heap.alloc_slice[U8](xsz)
+    defer Heap.free_slice(xbuf)
+    _ = src.read_exact_at(xbuf, hdr.xml_data.offset.to_i64)?
+    xi: Usize = 0
+    while xi < xsz
+      xml_raw.push(xbuf[xi])
+      xi += 1
+    end
+  end
+
+  num_entries = tbl_sz / wim_res_entry_size
+  meta_entries = Array[LookupEntry].new()
+  data_entries = Array[LookupEntry].new()
+
+  i: Usize = 0
+  while i < num_entries
+    eb = table_raw.slice(i * wim_res_entry_size, (i + 1) * wim_res_entry_size)
+    res = parse_res_hdr_short(eb.slice(0, 24))
+    pnum = binary.get_u16_le(eb, 24)
+    rcnt = binary.get_u32_le(eb, 26)
+    h = StaticArray[U8, 20].zero()
+    k: Usize = 0
+    while k < 20
+      h[k] = eb[30 + k]
+      k += 1
+    end
+    ent = LookupEntry.new(res, pnum, rcnt, h)
+    if (ent.res.flags & res_flag_metadata) != 0
+      meta_entries.push(ent)
+    else
+      data_entries.push(ent)
+    end
+    i += 1
+  end
+
+  parts = Array[PartSpec].new()
+  cur = PartSpec.new(1)
+  cur_data_off: U64 = wim_header_size.to_u64
+  xml_len: U64 = xml_raw.len.to_u64
+
+  # Place all metadata resources in Part 1 first (required by Windows Setup).
+  mi: Usize = 0
+  while mi < meta_entries.len
+    cur_data_off = add_entry_to_part(cur, cur_data_off, meta_entries[mi], hdr)
+    mi += 1
+  end
+
+  # Distribute data resources across Part 1..N under max_part_bytes.
+  di: Usize = 0
+  while di < data_entries.len
+    de = data_entries[di]
+    projected_table = (cur.entries.len + 1).to_u64 * wim_res_entry_size.to_u64
+    projected_total = cur_data_off + de.res.size + projected_table + xml_len
+    if projected_total > max_part_bytes and cur.entries.len > 0
+      cur.finalize_spec(cur_data_off, xml_len, hdr.xml_data)
+      parts.push(cur)
+      cur = PartSpec.new((parts.len + 1).to_u16)
+      cur_data_off = wim_header_size.to_u64
+    end
+    cur_data_off = add_entry_to_part(cur, cur_data_off, de, hdr)
+    di += 1
+  end
+  cur.finalize_spec(cur_data_off, xml_len, hdr.xml_data)
+  parts.push(cur)
+
+  total_p = parts.len.to_u16
+  pi: Usize = 0
+  while pi < parts.len
+    parts[pi].total_parts = total_p
+    pi += 1
+  end
+
+  Result[WimSplitPlan, String].ok(WimSplitPlan.new(src, hdr, xml_raw, parts))
+end
+
+def part_file_name(base_stem: String, part_num: U16) -> String
+  if part_num <= 1
+    return "#{base_stem}.swm"
+  end
+  "#{base_stem}#{part_num}.swm"
+end

@@ -1,0 +1,837 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Cinderboot CLI, privileged worker, Linux desktop installer, and desktop UI launcher.
+
+import "std/result"
+import "std/fs" as fs
+import "std/env" as env
+import "std/path" as path
+import "std/process" as process
+import "std/json" as json
+import "std/str" as str
+import "std/time" as time
+import "std/thread" as thread
+import "std/io"
+import "src/version/version" as ver
+import "src/device/types" as dtype
+import "src/device/device" as device
+import "src/image/detect" as detect
+import "src/unattend/unattend" as unattend
+import "src/flash/job" as job
+import "src/flash/raw" as raw
+import "src/flash/execute" as flash_exec
+import "src/elevate/elevate" as elevate
+import "src/ui/server" as ui_srv
+
+def fatalf(msg: String) -> Void
+  process.eputs(msg)
+  process.exit(1)
+end
+
+def print_help() -> Void
+  v = ver.version_string()
+  puts("Cinderboot v#{v} — Cross-Platform Bootable USB Creator (Zero Dependencies, GPL-3.0)")
+  puts("")
+  puts("Usage:")
+  puts("  cinderboot                      Launch the desktop UI")
+  puts("  cinderboot ui [flags]           Launch the desktop UI with options")
+  puts("  cinderboot list [flags]         List detected removable USB drives")
+  puts("  cinderboot inspect <image>      Inspect a Linux/Windows ISO or disk image")
+  puts("  cinderboot flash [flags]        Write an image to a removable USB drive")
+  puts("  cinderboot verify [flags]       Verify a flashed USB drive via SHA-256 read-back")
+  puts("  cinderboot --install            Install binary & desktop entry to ~/.local (Linux)")
+  puts("  cinderboot --uninstall          Remove installed files from ~/.local (Linux)")
+  puts("  cinderboot -v, --version        Show version")
+  puts("  cinderboot -h, --help           Show help")
+end
+
+def strip_flag_dashes(arg: String) -> String
+  if str.starts_with(arg, "--")
+    return arg.slice(2, arg.len).to_string
+  end
+  if str.starts_with(arg, "-")
+    return arg.slice(1, arg.len).to_string
+  end
+  arg
+end
+
+def parse_bool_val(s: String) -> Bool
+  low = str.to_lower(str.trim(s))
+  !(low == "0" or low == "false" or low == "no")
+end
+
+def run_ui(args: Array[String], icon_svg: Slice[U8]) -> I32
+  port: U16 = 0
+  no_open = false
+  i: Usize = 0
+  while i < args.len
+    a = args[i]
+    name = strip_flag_dashes(a)
+    eq = str.index_of(name, "=")
+    if eq != nil
+      k = name.slice(0, eq).to_string
+      v = name.slice(eq + 1, name.len).to_string
+      if k == "port"
+        p_opt = str.parse_i64(v)
+        if p_opt != nil and p_opt >= 0 and p_opt <= 65535
+          port = p_opt.to_u16
+        end
+      elsif k == "no-open"
+        no_open = parse_bool_val(v)
+      end
+    elsif name == "no-open"
+      no_open = true
+    elsif name == "port" and i + 1 < args.len
+      i += 1
+      p_opt = str.parse_i64(args[i])
+      if p_opt != nil and p_opt >= 0 and p_opt <= 65535
+        port = p_opt.to_u16
+      end
+    end
+    i += 1
+  end
+
+  match ui_srv.run_desktop(RunOptions.new(port, no_open, icon_svg))
+  when .ok(_)
+    return 0
+  when .err(e)
+    fatalf("UI error: #{e}")
+    return 1
+  end
+end
+
+def run_list(args: Array[String]) -> I32
+  as_json = false
+  include_fixed = false
+  i: Usize = 0
+  while i < args.len
+    name = strip_flag_dashes(args[i])
+    eq = str.index_of(name, "=")
+    if eq != nil
+      k = name.slice(0, eq).to_string
+      v = name.slice(eq + 1, name.len).to_string
+      if k == "json"
+        as_json = parse_bool_val(v)
+      elsif k == "include-fixed"
+        include_fixed = parse_bool_val(v)
+      end
+    elsif name == "json"
+      as_json = true
+    elsif name == "include-fixed"
+      include_fixed = true
+    end
+    i += 1
+  end
+
+  match device.list_removable(ListOptions.new(include_fixed))
+  when .ok(drives)
+    if as_json
+      arr = Array[JsonValue].new()
+      di: Usize = 0
+      while di < drives.len
+        arr.push(ui_srv.drive_to_json(drives[di], false))
+        di += 1
+      end
+      puts(json.stringify(json.j_arr(arr)))
+      return 0
+    end
+    if drives.len == 0
+      puts("No removable USB drives detected.")
+      return 0
+    end
+    di: Usize = 0
+    while di < drives.len
+      puts(drives[di].display_label())
+      di += 1
+    end
+    return 0
+  when .err(e)
+    fatalf("list drives: #{e}")
+    return 1
+  end
+end
+
+def run_inspect(args: Array[String]) -> I32
+  as_json = false
+  target = ""
+  i: Usize = 0
+  while i < args.len
+    a = args[i]
+    if str.starts_with(a, "-")
+      name = strip_flag_dashes(a)
+      eq = str.index_of(name, "=")
+      if eq != nil
+        k = name.slice(0, eq).to_string
+        v = name.slice(eq + 1, name.len).to_string
+        if k == "json"
+          as_json = parse_bool_val(v)
+        end
+      elsif name == "json"
+        as_json = true
+      end
+    elsif target.len == 0
+      target = a
+    end
+    i += 1
+  end
+
+  if target.len == 0
+    fatalf("usage: cinderboot inspect [--json] <image-path>")
+    return 1
+  end
+
+  match detect.inspect(target)
+  when .ok(info)
+    if as_json
+      puts(json.stringify(ui_srv.image_info_to_json(info, false)))
+      return 0
+    end
+    puts("File:        #{info.file_name} (#{dtype.format_bytes(info.size_bytes.to_u64)})")
+    puts("Detected:    #{info.summary}")
+    puts("Mode:        #{info.recommended_mode}")
+    if info.distro_badge.len > 0
+      puts("Distro:      #{info.distro_badge}")
+    end
+    if info.volume_label.len > 0
+      puts("Label:       #{info.volume_label}")
+    end
+    if info.install_wim_path.len > 0
+      puts("Windows WIM: #{info.install_wim_path} (#{dtype.format_bytes(info.install_wim_bytes)}, auto-split=#{info.requires_wim_split})")
+    end
+    return 0
+  when .err(e)
+    fatalf("inspect: #{e}")
+    return 1
+  end
+end
+
+def read_stdin_line() -> String
+  sf = fs.stdin_file()
+  br = BufReader.new(sf, 256)
+  defer br.close()
+  match br.read_line()
+  when .ok(ln)
+    if ln != nil
+      return ln
+    end
+    ""
+  when .err(_)
+    ""
+  end
+end
+
+def run_flash_cli(args: Array[String]) -> I32
+  img_paths = Array[String].new()
+  dev_path = ""
+  mode = "auto"
+  label = ""
+  verify = true
+  include_fixed = false
+  yes_flag = false
+  bypass_req = false
+  bypass_msa = false
+  no_bitlocker = false
+  skip_privacy = false
+  win_user = ""
+  boot_theme = "cinder"
+  boot_timeout: I32 = 30
+  mb_data = false
+  mb_data_label = "CINDERDATA"
+  mb_no_extra = false
+
+  i: Usize = 0
+  while i < args.len
+    a = args[i]
+    name = strip_flag_dashes(a)
+    eq = str.index_of(name, "=")
+    key = name
+    has_val = false
+    val = ""
+    if eq != nil
+      key = name.slice(0, eq).to_string
+      val = name.slice(eq + 1, name.len).to_string
+      has_val = true
+    end
+
+    if key == "image"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      tv = str.trim(val)
+      if tv.len > 0
+        img_paths.push(tv)
+      end
+    elsif key == "device"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      dev_path = val
+    elsif key == "mode"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      mode = val
+    elsif key == "label"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      label = val
+    elsif key == "verify"
+      if has_val
+        verify = parse_bool_val(val)
+      else
+        verify = true
+      end
+    elsif key == "include-fixed"
+      if has_val
+        include_fixed = parse_bool_val(val)
+      else
+        include_fixed = true
+      end
+    elsif key == "yes"
+      if has_val
+        yes_flag = parse_bool_val(val)
+      else
+        yes_flag = true
+      end
+    elsif key == "win-bypass-req"
+      if has_val
+        bypass_req = parse_bool_val(val)
+      else
+        bypass_req = true
+      end
+    elsif key == "win-bypass-msa"
+      if has_val
+        bypass_msa = parse_bool_val(val)
+      else
+        bypass_msa = true
+      end
+    elsif key == "win-no-bitlocker"
+      if has_val
+        no_bitlocker = parse_bool_val(val)
+      else
+        no_bitlocker = true
+      end
+    elsif key == "win-skip-privacy"
+      if has_val
+        skip_privacy = parse_bool_val(val)
+      else
+        skip_privacy = true
+      end
+    elsif key == "win-user"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      win_user = val
+    elsif key == "boot-theme"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      boot_theme = val
+    elsif key == "boot-timeout"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      t_opt = str.parse_i64(val)
+      if t_opt != nil
+        boot_timeout = t_opt.to_i32
+      end
+    elsif key == "multiboot-data"
+      if has_val
+        mb_data = parse_bool_val(val)
+      else
+        mb_data = true
+      end
+    elsif key == "multiboot-data-label"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      mb_data_label = val
+    elsif key == "no-extra-boot"
+      if has_val
+        mb_no_extra = parse_bool_val(val)
+      else
+        mb_no_extra = true
+      end
+    end
+    i += 1
+  end
+
+  if img_paths.len == 0 or dev_path.len == 0
+    fatalf("usage: cinderboot flash --image <path> [--image <path2> ...] --device <dev> [options]")
+    return 1
+  end
+
+  drv_res = device.find_by_path(dev_path, ListOptions.new(include_fixed))
+  drv = Drive.new("", "", "", "", "", 0, 512, "", false, false, false, Array[String].new(), Array[String].new(), 0)
+  match drv_res
+  when .ok(d)
+    drv = d
+  when .err(e)
+    fatalf(e)
+    return 1
+  end
+
+  inspected = Array[ImageInfo].new()
+  ii: Usize = 0
+  while ii < img_paths.len
+    match detect.inspect(img_paths[ii])
+    when .ok(inf)
+      inspected.push(inf)
+    when .err(e)
+      fatalf("inspect image '#{img_paths[ii]}': #{e}")
+      return 1
+    end
+    ii += 1
+  end
+
+  if !yes_flag
+    puts("")
+    puts("WARNING: ALL DATA ON THIS USB DRIVE WILL BE ERASED!")
+    puts("  Target: #{drv.display_label()}")
+    is_mb = mode == job.mode_multiboot() or inspected.len > 1
+    if !is_mb
+      puts("  Image:  #{inspected[0].file_name} (#{inspected[0].summary})")
+    else
+      t_lbl = "#{boot_timeout}s"
+      if boot_timeout < 0
+        t_lbl = "wait"
+      elsif boot_timeout == 0
+        t_lbl = "30s"
+      elsif boot_timeout > 300
+        t_lbl = "300s"
+      end
+      puts("  Mode:   Multi-Distro Linux UEFI USB (#{inspected.len} ISO(s), theme=#{boot_theme}, timeout=#{t_lbl})")
+      k: Usize = 0
+      while k < inspected.len
+        puts("    #{k + 1}. #{inspected[k].file_name} (#{dtype.format_bytes(inspected[k].size_bytes.to_u64)})")
+        k += 1
+      end
+      if mb_data
+        puts("  Data:   Format remaining space as FAT32 (#{mb_data_label})")
+      end
+    end
+    process.print("Type ERASE to continue: ")
+    process.flush_stdout()
+    ans = str.trim(read_stdin_line())
+    if ans != "ERASE"
+      puts("Aborted.")
+      return 0
+    end
+  end
+
+  process.watch_interrupt()
+  cancel = CancelToken.new()
+  stop_sig = BoolBox.new(false)
+  sig_thr = thread.spawn(fn() -> Void do
+    while !stop_sig.get()
+      if process.interrupted()
+        cancel.cancel()
+        return
+      end
+      time.sleep_ms(50)
+    end
+  end)
+
+  spec = JobSpec.new()
+  spec.image_path = img_paths[0]
+  spec.image_paths = img_paths
+  spec.device_path = drv.device_path
+  spec.mode = mode
+  spec.volume_label = label
+  spec.verify = verify
+  spec.include_fixed_usb = include_fixed
+  spec.unattend = UnattendOptions.new(bypass_req, bypass_msa, no_bitlocker, skip_privacy, win_user)
+  spec.multiboot = MultibootOptions.new(boot_theme, boot_timeout, mb_data, mb_data_label, mb_no_extra)
+
+  sink = job.new_cli_sink()
+  res = elevate.run_flash(cancel, spec, sink)
+  stop_sig.set(true)
+  _ = sig_thr.join()
+
+  match res
+  when .ok(_)
+    return 0
+  when .err(e)
+    fatalf("Flash failed: #{e}")
+    return 1
+  end
+end
+
+def run_verify_cli(args: Array[String]) -> I32
+  img_path = ""
+  dev_path = ""
+  include_fixed = false
+  i: Usize = 0
+  while i < args.len
+    name = strip_flag_dashes(args[i])
+    eq = str.index_of(name, "=")
+    key = name
+    has_val = false
+    val = ""
+    if eq != nil
+      key = name.slice(0, eq).to_string
+      val = name.slice(eq + 1, name.len).to_string
+      has_val = true
+    end
+    if key == "image"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      img_path = val
+    elsif key == "device"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      dev_path = val
+    elsif key == "include-fixed"
+      if has_val
+        include_fixed = parse_bool_val(val)
+      else
+        include_fixed = true
+      end
+    end
+    i += 1
+  end
+
+  if img_path.len == 0 or dev_path.len == 0
+    fatalf("usage: cinderboot verify --image <path> --device <dev>")
+    return 1
+  end
+
+  process.watch_interrupt()
+  cancel = CancelToken.new()
+  stop_sig = BoolBox.new(false)
+  sig_thr = thread.spawn(fn() -> Void do
+    while !stop_sig.get()
+      if process.interrupted()
+        cancel.cancel()
+        return
+      end
+      time.sleep_ms(50)
+    end
+  end)
+
+  sink = job.new_cli_sink()
+  res = raw.verify_image_against_device(cancel, img_path, dev_path, include_fixed, sink)
+  stop_sig.set(true)
+  _ = sig_thr.join()
+
+  match res
+  when .ok(sum)
+    puts("Verified OK! SHA-256: #{sum}")
+    return 0
+  when .err(e)
+    fatalf("Verify failed: #{e}")
+    return 1
+  end
+end
+
+def run_worker(args: Array[String]) -> I32
+  spec_path = ""
+  events_path = ""
+  cancel_path = ""
+  i: Usize = 0
+  while i < args.len
+    name = strip_flag_dashes(args[i])
+    eq = str.index_of(name, "=")
+    key = name
+    has_val = false
+    val = ""
+    if eq != nil
+      key = name.slice(0, eq).to_string
+      val = name.slice(eq + 1, name.len).to_string
+      has_val = true
+    end
+    if key == "spec"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      spec_path = val
+    elsif key == "events"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      events_path = val
+    elsif key == "cancel"
+      if !has_val and i + 1 < args.len
+        i += 1
+        val = args[i]
+      end
+      cancel_path = val
+    end
+    i += 1
+  end
+
+  if spec_path.len == 0
+    return 2
+  end
+
+  sink = job.new_worker_stdout_sink()
+  if events_path.len > 0
+    sink = job.new_worker_file_sink(events_path)
+  end
+
+  raw_txt = fs.read_file(spec_path)
+  if raw_txt == nil
+    sink.emit(ProgressEvent.new("error", 0, 0, 0.0, 0.0, "", "", true, "cannot read worker spec '#{spec_path}'"))
+    return 1
+  end
+
+  spec_res = job.parse_job_spec_json(raw_txt)
+  spec = JobSpec.new()
+  match spec_res
+  when .ok(sp)
+    spec = sp
+  when .err(e)
+    sink.emit(ProgressEvent.new("error", 0, 0, 0.0, 0.0, "", "", true, e))
+    return 1
+  end
+
+  process.watch_interrupt()
+  cancel = CancelToken.new(cancel_path)
+  done_box = BoolBox.new(false)
+
+  sig_thr = thread.spawn(fn() -> Void do
+    while !done_box.get()
+      if process.interrupted()
+        cancel.cancel()
+        return
+      end
+      if cancel_path.len > 0 and fs.exists(cancel_path)
+        cancel.cancel()
+        return
+      end
+      time.sleep_ms(50)
+    end
+  end)
+
+  # Only arm the stdin EOF tripwire when stdin is a real pipe (Linux pkexec/sudo).
+  sf = fs.stdin_file()
+  if sf.is_pipe()
+    _ = thread.spawn(fn() -> Void do
+      b = StaticArray[U8, 1].zero()
+      _ = sf.read(b.as_slice)
+      cancel.cancel()
+    end)
+  end
+
+  exec_res = flash_exec.execute(cancel, spec, sink)
+  done_box.set(true)
+  _ = sig_thr.join()
+
+  match exec_res
+  when .ok(_)
+    return 0
+  when .err(e)
+    if cancel.is_cancelled() or str.contains(e, "cancelled")
+      sink.emit(ProgressEvent.new("cancelled", 0, 0, 0.0, 0.0, "Flash cancelled by user", "", true, "Flash cancelled by user"))
+      return 130
+    end
+    sink.emit(ProgressEvent.new("error", 0, 0, 0.0, 0.0, "", "", true, e))
+    return 1
+  end
+end
+
+def run_install_linux(icon_svg: Slice[U8], icon_png: Slice[U8]) -> I32
+  if device.is_windows()
+    puts("On Windows, Cinderboot runs as a standalone portable executable — no install required.")
+    return 0
+  end
+  home = env.get("HOME")
+  if home == nil or home.len == 0
+    fatalf("resolve HOME: environment variable HOME is unset")
+    return 1
+  end
+  prefix = env.get("PREFIX") ?? ""
+  if prefix.len == 0
+    prefix = path.join(home, ".local")
+  end
+
+  self_res = device.self_executable()
+  self_exe = ""
+  match self_res
+  when .ok(se)
+    self_exe = se
+  when .err(e)
+    fatalf("resolve executable: #{e}")
+    return 1
+  end
+
+  app_dir = path.join(prefix, "share/cinderboot")
+  bin_dir = path.join(prefix, "bin")
+  desktop_dir = path.join(prefix, "share/applications")
+  icon_svg_dir = path.join(prefix, "share/icons/hicolor/scalable/apps")
+  icon_png_dir = path.join(prefix, "share/icons/hicolor/256x256/apps")
+
+  dirs = Array[String].new()
+  dirs.push(app_dir)
+  dirs.push(bin_dir)
+  dirs.push(desktop_dir)
+  dirs.push(icon_svg_dir)
+  dirs.push(icon_png_dir)
+  di: Usize = 0
+  while di < dirs.len
+    if !fs.mkdir_all(dirs[di])
+      fatalf("mkdir #{dirs[di]} failed")
+      return 1
+    end
+    di += 1
+  end
+
+  src_res = fs.read_bytes(self_exe)
+  match src_res
+  when .ok(src_bytes)
+    dst_bin = path.join(app_dir, "cinderboot")
+    tmp_bin = "#{dst_bin}.new"
+    if !fs.write_bytes(tmp_bin, src_bytes.as_slice)
+      fatalf("write binary #{tmp_bin} failed")
+      return 1
+    end
+    _ = fs.chmod(tmp_bin, 493)
+    if !fs.rename(tmp_bin, dst_bin)
+      _ = fs.remove(tmp_bin)
+      fatalf("install binary to #{dst_bin} failed")
+      return 1
+    end
+
+    link_path = path.join(bin_dir, "cinderboot")
+    need_link = true
+    match fs.readlink(link_path)
+    when .ok(target)
+      if target == dst_bin
+        need_link = false
+      end
+    when .err(_)
+    end
+    if need_link
+      _ = fs.remove(link_path)
+      if !fs.symlink(dst_bin, link_path)
+        fatalf("symlink #{link_path} failed")
+        return 1
+      end
+    end
+
+    app_icon_png = path.join(app_dir, "icon.png")
+    _ = fs.write_bytes(app_icon_png, icon_png)
+    _ = fs.write_bytes(path.join(icon_svg_dir, "cinderboot.svg"), icon_svg)
+    _ = fs.write_bytes(path.join(icon_png_dir, "cinderboot.png"), icon_png)
+
+    desktop = "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Cinderboot\nGenericName=Bootable USB Creator\nComment=Create bootable USB drives from Linux and Windows ISOs or disk images\nExec=#{link_path}\nIcon=#{app_icon_png}\nTerminal=false\nCategories=System;Utility;\nKeywords=usb;iso;bootable;flash;windows;linux;\nStartupNotify=true\n"
+    _ = fs.write_file(path.join(desktop_dir, "cinderboot.desktop"), desktop)
+
+    gtk = process.look_path("gtk-update-icon-cache")
+    if gtk != nil
+      ga = Array[String].new()
+      ga.push("-f")
+      ga.push("-t")
+      ga.push(path.join(prefix, "share/icons/hicolor"))
+      _ = process.run_argv(gtk, ga)
+    end
+    udd = process.look_path("update-desktop-database")
+    if udd != nil
+      ua = Array[String].new()
+      ua.push(desktop_dir)
+      _ = process.run_argv(udd, ua)
+    end
+
+    puts("Installed Cinderboot v#{ver.version_string()} to #{app_dir}")
+    puts("Run with: #{link_path}")
+    return 0
+  when .err(e)
+    fatalf("read self binary: #{e}")
+    return 1
+  end
+end
+
+def run_uninstall_linux() -> I32
+  if device.is_windows()
+    puts("On Windows, simply delete the portable Cinderboot executable.")
+    return 0
+  end
+  home = env.get("HOME")
+  if home == nil or home.len == 0
+    return 0
+  end
+  prefix = env.get("PREFIX") ?? ""
+  if prefix.len == 0
+    prefix = path.join(home, ".local")
+  end
+  _ = fs.remove(path.join(prefix, "bin/cinderboot"))
+  _ = fs.remove(path.join(prefix, "share/applications/cinderboot.desktop"))
+  _ = fs.remove(path.join(prefix, "share/icons/hicolor/scalable/apps/cinderboot.svg"))
+  _ = fs.remove(path.join(prefix, "share/icons/hicolor/256x256/apps/cinderboot.png"))
+  _ = fs.remove(path.join(prefix, "share/cinderboot/icon.png"))
+  _ = fs.remove(path.join(prefix, "share/cinderboot/cinderboot"))
+  _ = fs.rmdir(path.join(prefix, "share/cinderboot"))
+  puts("Uninstalled Cinderboot.")
+  0
+end
+
+def main() -> I32
+  icon_svg = Embed.bytes("../assets/icon.svg")
+  icon_png = Embed.bytes("../assets/icon.png")
+
+  all_args = process.args()
+  if all_args.len < 2
+    match ui_srv.run_desktop(RunOptions.new(0, false, icon_svg))
+    when .ok(_)
+      return 0
+    when .err(e)
+      fatalf("UI error: #{e}")
+      return 1
+    end
+  end
+
+  cmd = all_args[1]
+  sub = Array[String].new()
+  i: Usize = 2
+  while i < all_args.len
+    sub.push(all_args[i])
+    i += 1
+  end
+
+  if cmd == "-v" or cmd == "--version" or cmd == "version"
+    os_name = "linux"
+    if device.is_windows()
+      os_name = "windows"
+    end
+    puts("cinderboot v#{ver.version_string()} (#{os_name}/amd64, GPL-3.0)")
+    return 0
+  elsif cmd == "-h" or cmd == "--help" or cmd == "help"
+    print_help()
+    return 0
+  elsif cmd == "ui"
+    return run_ui(sub, icon_svg)
+  elsif cmd == "list"
+    return run_list(sub)
+  elsif cmd == "inspect"
+    return run_inspect(sub)
+  elsif cmd == "flash"
+    return run_flash_cli(sub)
+  elsif cmd == "verify"
+    return run_verify_cli(sub)
+  elsif cmd == "worker"
+    return run_worker(sub)
+  elsif cmd == "--install"
+    return run_install_linux(icon_svg, icon_png)
+  elsif cmd == "--uninstall"
+    return run_uninstall_linux()
+  end
+
+  process.eputs("Unknown command: #{cmd}")
+  process.eputs("")
+  print_help()
+  2
+end

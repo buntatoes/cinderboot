@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H read-only ISO9660, Rock Ridge (SUSP/RRIP), Joliet, and El Torito parser.
+
+import "std/result"
+import "std/binary" as binary
+import "std/utf16" as utf16
+import "std/str" as str
+import "std/io"
+import "src/io/block" as block
+import "src/image/imagefs" as imagefs
+
+const iso_sector_size: I64 = 2048
+
+def iso_sector_bytes() -> I64
+  iso_sector_size
+end
+
+def decode_utf16_be_trimmed(b: Slice[U8]) -> String
+  raw = utf16.decode_be(b)
+  end_len = raw.len
+  while end_len > 0 and raw[end_len - 1] == 0
+    end_len -= 1
+  end
+  str.trim(raw.slice(0, end_len).to_string)
+end
+
+def format_iso_ts(b: Slice[U8]) -> String
+  if b.len < 16
+    return ""
+  end
+  all_zero = true
+  i: Usize = 0
+  while i < 16
+    c = b[i]
+    if c < 48 or c > 57
+      return ""
+    end
+    if c != 48
+      all_zero = false
+    end
+    i += 1
+  end
+  if all_zero
+    return ""
+  end
+  s = b.slice(0, 16).to_string
+  "#{s.slice(0, 4).to_string}-#{s.slice(4, 6).to_string}-#{s.slice(6, 8).to_string}-#{s.slice(8, 10).to_string}-#{s.slice(10, 12).to_string}-#{s.slice(12, 14).to_string}-#{s.slice(14, 16).to_string}"
+end
+
+def parse_iso9660_uuid(creation: Slice[U8], modification: Slice[U8]) -> String
+  # Match GRUB2 (grub_iso9660_uuid) and blkid: prefer modification timestamp, fall back to creation.
+  u = format_iso_ts(modification)
+  if u.len > 0
+    return u
+  end
+  format_iso_ts(creation)
+end
+
+def detect_rock_ridge(dev: BlockDev, root_lba: U32, root_size: U32) -> Bool
+  if root_lba == 0 or root_size == 0
+    return false
+  end
+  read_len = root_size
+  max_probe: U32 = 16384
+  if read_len > max_probe
+    read_len = max_probe
+  end
+  buf = Heap.alloc_slice[U8](read_len.to_usize)
+  defer Heap.free_slice(buf)
+  r_res = dev.read_exact_at(buf, root_lba.to_i64 * iso_sector_size)
+  match r_res
+  when .ok(_)
+  when .err(_)
+    return false
+  end
+
+  pos: Usize = 0
+  while pos < buf.len
+    rec_len = buf[pos].to_usize
+    if rec_len == 0
+      next_sec = ((pos / 2048) + 1) * 2048
+      if next_sec <= pos or next_sec >= buf.len
+        break
+      end
+      pos = next_sec
+      next
+    end
+    if pos + rec_len > buf.len or rec_len < 34
+      break
+    end
+    rec = buf.slice(pos, pos + rec_len)
+    pos += rec_len
+    name_len = rec[32].to_usize
+    su_start = 33 + name_len
+    if (su_start & 1) != 0
+      su_start += 1
+    end
+    off = su_start
+    while off + 4 <= rec.len
+      elen = rec[off + 2].to_usize
+      if elen < 4 or off + elen > rec.len
+        break
+      end
+      s0 = rec[off]
+      s1 = rec[off + 1]
+      if s0 == 83 and s1 == 80 and elen >= 7 and rec[off + 4] == 0xBE and rec[off + 5] == 0xEF
+        return true
+      end
+      if (s0 == 78 and s1 == 77) or (s0 == 82 and s1 == 82) or (s0 == 80 and s1 == 88)
+        return true
+      end
+      if s0 == 83 and s1 == 84
+        break
+      end
+      off += elen
+    end
+  end
+  false
+end
+
+def parse_rock_ridge_name(dev: BlockDev, total_size: I64, su: Slice[U8], depth: I32) -> String
+  if depth > 4 or su.len < 4
+    return ""
+  end
+  out = ByteBuf.new()
+  ce_lba: U32 = 0
+  ce_off: U32 = 0
+  ce_len: U32 = 0
+  done = false
+
+  off: Usize = 0
+  while off + 4 <= su.len
+    elen = su[off + 2].to_usize
+    if elen < 4 or off + elen > su.len
+      break
+    end
+    s0 = su[off]
+    s1 = su[off + 1]
+    if s0 == 83 and s1 == 84
+      break
+    end
+    if s0 == 78 and s1 == 77 and elen >= 5
+      flags = su[off + 4]
+      if (flags & 0x06) == 0
+        out.write_slice(su.slice(off + 5, off + elen))
+        if (flags & 0x01) == 0
+          done = true
+        end
+      end
+    elsif s0 == 67 and s1 == 69 and elen >= 28
+      ce_lba = binary.get_u32_le(su, off + 4)
+      ce_off = binary.get_u32_le(su, off + 12)
+      ce_len = binary.get_u32_le(su, off + 20)
+    end
+    off += elen
+  end
+
+  if !done and ce_len > 0 and ce_len <= 65536
+    abs_off = ce_lba.to_i64 * iso_sector_size + ce_off.to_i64
+    if abs_off >= 0 and abs_off + ce_len.to_i64 <= total_size
+      cont = Heap.alloc_slice[U8](ce_len.to_usize)
+      defer Heap.free_slice(cont)
+      cr = dev.read_exact_at(cont, abs_off)
+      match cr
+      when .ok(_)
+        out.write_str(parse_rock_ridge_name(dev, total_size, cont, depth + 1))
+      when .err(_)
+      end
+    end
+  end
+  out.to_string()
+end
+
+def walk_iso_dir(
+  fs_obj: ImageFs,
+  dev: BlockDev,
+  total_size: I64,
+  use_rock_ridge: Bool,
+  use_joliet: Bool,
+  lba: U32,
+  size: U32,
+  prefix: String,
+  depth: I32
+) -> Result[Bool, String]
+  if depth > 64 or size == 0
+    return Result[Bool, String].ok(true)
+  end
+  max_dir_sz: U32 = 67108864
+  if size > max_dir_sz
+    return Result[Bool, String].err("ISO9660 directory '#{prefix}' exceeds size limit (#{size} bytes)")
+  end
+  dir_off = lba.to_i64 * iso_sector_size
+  if dir_off < 0 or dir_off + size.to_i64 > total_size
+    return Result[Bool, String].err("ISO9660 directory '#{prefix}' exceeds image bounds")
+  end
+
+  data = Heap.alloc_slice[U8](size.to_usize)
+  defer Heap.free_slice(data)
+  _ = dev.read_exact_at(data, dir_off)?
+
+  pos: Usize = 0
+  while pos < data.len
+    rec_len = data[pos].to_usize
+    if rec_len == 0
+      next_sec = ((pos / 2048) + 1) * 2048
+      if next_sec <= pos or next_sec >= data.len
+        break
+      end
+      pos = next_sec
+      next
+    end
+    if pos + rec_len > data.len or rec_len < 34
+      break
+    end
+    rec = data.slice(pos, pos + rec_len)
+    pos += rec_len
+
+    ext_lba = binary.get_u32_le(rec, 2)
+    ext_len = binary.get_u32_le(rec, 10)
+    flags = rec[25]
+    name_len = rec[32].to_usize
+    if 33 + name_len > rec.len or name_len == 0
+      next
+    end
+    raw_name = rec.slice(33, 33 + name_len)
+    if name_len == 1 and (raw_name[0] == 0 or raw_name[0] == 1)
+      next
+    end
+
+    name = ""
+    if use_rock_ridge
+      su_start = 33 + name_len
+      if (su_start & 1) != 0
+        su_start += 1
+      end
+      if su_start < rec.len
+        name = parse_rock_ridge_name(dev, total_size, rec.slice(su_start, rec.len), 0)
+      end
+    end
+    if name.len == 0
+      if use_joliet
+        name = decode_utf16_be_trimmed(raw_name)
+      else
+        name = raw_name.to_string
+      end
+      semi = str.index_of(name, ";")
+      if semi != nil
+        name = name.slice(0, semi).to_string
+      end
+      if name.len > 0 and name[name.len - 1] == 46
+        name = name.slice(0, name.len - 1).to_string
+      end
+    end
+    if name.len == 0
+      next
+    end
+
+    rel = name
+    if prefix.len > 0
+      rel = "#{prefix}/#{name}"
+    end
+    is_dir = (flags & 0x02) != 0
+
+    if is_dir
+      ent = ImageEntry.new(rel, ext_len.to_u64, true)
+      fs_obj.add_node(ImageNode.new(ent, false, Array[U8].new(), Array[BlockExtent].new()))
+      _ = walk_iso_dir(fs_obj, dev, total_size, use_rock_ridge, use_joliet, ext_lba, ext_len, rel, depth + 1)?
+      next
+    end
+
+    # Support ISO9660 multi-extent files (>4 GiB files split across consecutive directory records).
+    existing_idx = fs_obj.index.get(rel)
+    if existing_idx != nil
+      node = fs_obj.nodes[existing_idx.to_usize]
+      if !node.entry.is_dir
+        node.entry.size += ext_len.to_u64
+        fs_obj.entries[existing_idx.to_usize].size = node.entry.size
+        node.extents.push(BlockExtent.new(ext_lba.to_i64 * iso_sector_size, ext_len.to_i64))
+        next
+      end
+    end
+
+    exts = Array[BlockExtent].new()
+    exts.push(BlockExtent.new(ext_lba.to_i64 * iso_sector_size, ext_len.to_i64))
+    ent = ImageEntry.new(rel, ext_len.to_u64, false)
+    fs_obj.add_node(ImageNode.new(ent, false, Array[U8].new(), exts))
+  end
+  Result[Bool, String].ok(true)
+end
+
+def open_iso9660(dev: BlockDev, total_size: I64) -> Result[ImageFs, String]
+  if total_size < 17 * iso_sector_size
+    return Result[ImageFs, String].err("not a valid ISO9660 image")
+  end
+
+  pvd_root_lba: U32 = 0
+  pvd_root_size: U32 = 0
+  svd_root_lba: U32 = 0
+  svd_root_size: U32 = 0
+  el_torito_cat_lba: U32 = 0
+  label = ""
+  fs_uuid = ""
+  have_pvd = false
+  have_joliet = false
+  has_el_torito = false
+
+  sec = Heap.alloc_slice[U8](2048)
+  defer Heap.free_slice(sec)
+
+  lba: I64 = 16
+  while lba < 64
+    if (lba + 1) * iso_sector_size > total_size
+      break
+    end
+    r_res = dev.read_exact_at(sec, lba * iso_sector_size)
+    match r_res
+    when .ok(_)
+    when .err(_)
+      break
+    end
+    if sec.slice(1, 6).to_string != "CD001"
+      break
+    end
+    vd_type = sec[0]
+    if vd_type == 255
+      break
+    end
+    if vd_type == 0
+      if str.starts_with(sec.slice(7, 39).to_string, "EL TORITO SPECIFICATION")
+        has_el_torito = true
+        el_torito_cat_lba = binary.get_u32_le(sec, 71)
+      end
+    elsif vd_type == 1
+      label = str.trim(sec.slice(40, 72).to_string)
+      pvd_root_lba = binary.get_u32_le(sec, 158)
+      pvd_root_size = binary.get_u32_le(sec, 166)
+      fs_uuid = parse_iso9660_uuid(sec.slice(813, 829), sec.slice(830, 846))
+      have_pvd = true
+    elsif vd_type == 2
+      if sec[88] == 37 and sec[89] == 47 and (sec[90] == 64 or sec[90] == 67 or sec[90] == 69)
+        svd_root_lba = binary.get_u32_le(sec, 158)
+        svd_root_size = binary.get_u32_le(sec, 166)
+        jl = decode_utf16_be_trimmed(sec.slice(40, 72))
+        if jl.len > 0
+          label = jl
+        end
+        have_joliet = true
+      end
+    end
+    lba += 1
+  end
+
+  if !have_pvd
+    return Result[ImageFs, String].err("not a valid ISO9660 image")
+  end
+
+  have_rock_ridge = detect_rock_ridge(dev, pvd_root_lba, pvd_root_size)
+  use_joliet = have_joliet and !have_rock_ridge
+
+  fmt_name = "ISO9660"
+  if have_rock_ridge
+    fmt_name = "ISO9660 (Rock Ridge)"
+  elsif use_joliet
+    fmt_name = "ISO9660 (Joliet)"
+  end
+
+  fs_obj = ImageFs.new(fmt_name, label, dev)
+  fs_obj.fs_uuid = fs_uuid
+  fs_obj.has_el_torito = has_el_torito
+  fs_obj.el_torito_catalog_lba = el_torito_cat_lba
+
+  root_lba = pvd_root_lba
+  root_size = pvd_root_size
+  if use_joliet and svd_root_lba != 0 and svd_root_size != 0
+    root_lba = svd_root_lba
+    root_size = svd_root_size
+  end
+
+  _ = walk_iso_dir(fs_obj, dev, total_size, have_rock_ridge, use_joliet, root_lba, root_size, "", 0)?
+  Result[ImageFs, String].ok(fs_obj)
+end

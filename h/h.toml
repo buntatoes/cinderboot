@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name = "cinderboot"
+entry = "src/main.hl"
+opt = 2

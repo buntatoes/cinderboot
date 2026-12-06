@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Transparent raw or compressed (.gz, .bz2, .zip) image sequential stream reader.
+
+import "std/result"
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+import "src/compress/gzip" as gzip
+import "src/compress/bzip2" as bzip2
+import "src/compress/zip" as zip
+
+class RawStream
+  # kind: 0 = raw File, 1 = gzip, 2 = bzip2, 3 = zip
+  kind: I32
+  expected_size: I64
+  compressed: Bool
+  file: File?
+  gz: GzipReader?
+  bz: Bzip2Reader?
+  za: ZipArchive?
+  ze: ZipEntryReader?
+  closed: Bool
+
+  def initialize(
+    @kind: I32,
+    @expected_size: I64,
+    @compressed: Bool,
+    @file: File?,
+    @gz: GzipReader?,
+    @bz: Bzip2Reader?,
+    @za: ZipArchive?,
+    @ze: ZipEntryReader?
+  )
+    @closed = false
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @closed
+      return Result[Usize, String].err("RawStream is closed")
+    end
+    if @kind == 0
+      f = @file
+      if f == nil
+        return Result[Usize, String].err("raw stream missing file handle")
+      end
+      return f.read(out)
+    elsif @kind == 1
+      g = @gz
+      if g == nil
+        return Result[Usize, String].err("gzip stream missing reader")
+      end
+      return g.read(out)
+    elsif @kind == 2
+      b = @bz
+      if b == nil
+        return Result[Usize, String].err("bzip2 stream missing reader")
+      end
+      return b.read(out)
+    end
+    z = @ze
+    if z == nil
+      return Result[Usize, String].err("zip stream missing entry reader")
+    end
+    z.read(out)
+  end
+
+  def close() -> Void
+    if @closed
+      return
+    end
+    @closed = true
+    z = @ze
+    if z != nil
+      z.close()
+    end
+    za = @za
+    if za != nil
+      za.close()
+    end
+    g = @gz
+    if g != nil
+      g.close()
+    end
+    b = @bz
+    if b != nil
+      b.close()
+    end
+    f = @file
+    if f != nil
+      f.close()
+    end
+  end
+end
+
+def open_raw_stream(img_path: String) -> Result[RawStream, String]
+  lower = str.to_lower(img_path)
+
+  if str.ends_with(lower, ".zip")
+    za = zip.open_file(img_path)?
+    chosen = za.pick_image_entry()
+    if chosen == nil
+      za.close()
+      return Result[RawStream, String].err("zip archive contains no image file: #{path.basename(img_path)}")
+    end
+    er_res = za.open_entry(chosen)
+    match er_res
+    when .ok(er)
+      return Result[RawStream, String].ok(
+        RawStream.new(3, chosen.uncomp_size.to_i64, true, nil, nil, nil, za, er)
+      )
+    when .err(e)
+      za.close()
+      return Result[RawStream, String].err(e)
+    end
+  end
+
+  f = fs.open_read(img_path)?
+  sz_res = f.size()
+  file_sz: I64 = 0
+  match sz_res
+  when .ok(v)
+    file_sz = v
+  when .err(e)
+    f.close()
+    return Result[RawStream, String].err(e)
+  end
+
+  if str.ends_with(lower, ".gz")
+    gr_res = gzip.open_file(f)
+    match gr_res
+    when .ok(gr)
+      return Result[RawStream, String].ok(RawStream.new(1, -1, true, f, gr, nil, nil, nil))
+    when .err(e)
+      f.close()
+      return Result[RawStream, String].err("open gzip stream: #{e}")
+    end
+  end
+
+  if str.ends_with(lower, ".bz2")
+    br = bzip2.open_file(f)
+    return Result[RawStream, String].ok(RawStream.new(2, -1, true, f, nil, br, nil, nil))
+  end
+
+  Result[RawStream, String].ok(RawStream.new(0, file_sz, false, f, nil, nil, nil, nil))
+end

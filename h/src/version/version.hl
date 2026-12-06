@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Application version metadata.
+
+@[nogc]
+def version_string() -> String
+  "0.0.7"
+end

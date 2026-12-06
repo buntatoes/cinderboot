@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Direct raw and transparently decompressed disk image flashing, recovery retries,
+# SHA-256 read-back verification, and post-flash hybrid GPT backup relocation.
+
+import "std/result"
+import "std/time" as time
+import "std/str" as str
+import "src/io/block" as block
+import "src/hash/sha256" as sha256
+import "src/fs/gpt" as gpt
+import "src/device/types" as dtype
+import "src/device/device" as device
+import "src/image/stream" as stream
+import "src/image/detect" as detect
+import "src/flash/job" as job
+
+const raw_chunk_size: Usize = 2097152
+const raw_sync_interval: U64 = 16777216
+const max_retry_attempt: I32 = 3
+
+struct RawWriteResult
+  sha256_hex: String
+  written_bytes: U64
+end
+
+def is_fatal_io_error(err: String) -> Bool
+  str.contains(err, "cancelled") or str.contains(err, "err 28") or str.contains(err, "err 30") or str.contains(err, "err 13") or str.contains(err, "err 1)") or str.contains(err, "err 19")
+end
+
+def write_with_recovery(
+  cancel: CancelToken,
+  dst: BlockDev,
+  offset: U64,
+  data: Slice[U8],
+  sink: ProgressSink
+) -> Result[Bool, String]
+  last_err = ""
+  attempt: I32 = 0
+  while attempt <= max_retry_attempt
+    _ = cancel.check()?
+    if attempt > 0
+      sink.emit(ProgressEvent.new(
+        "recovering",
+        0,
+        0,
+        0.0,
+        0.0,
+        "Transient write error at #{dtype.format_bytes(offset)} — recovering (retry #{attempt}/#{max_retry_attempt})..."
+      ))
+      time.sleep_ms(attempt.to_i64 * 250)
+      _ = cancel.check()?
+    end
+    res = dst.write_all_at(data, offset.to_i64)
+    match res
+    when .ok(n)
+      if n == data.len
+        return Result[Bool, String].ok(true)
+      end
+      last_err = "short write at offset #{offset}"
+    when .err(e)
+      last_err = e
+      if is_fatal_io_error(e)
+        return Result[Bool, String].err(e)
+      end
+    end
+    attempt += 1
+  end
+  Result[Bool, String].err(last_err)
+end
+
+def read_with_recovery(
+  cancel: CancelToken,
+  src: BlockDev,
+  offset: U64,
+  buf: Slice[U8],
+  sink: ProgressSink
+) -> Result[Usize, String]
+  last_err = ""
+  attempt: I32 = 0
+  while attempt <= max_retry_attempt
+    _ = cancel.check()?
+    if attempt > 0
+      sink.emit(ProgressEvent.new(
+        "recovering",
+        0,
+        0,
+        0.0,
+        0.0,
+        "Transient read error during verify at #{dtype.format_bytes(offset)} — recovering (retry #{attempt}/#{max_retry_attempt})..."
+      ))
+      time.sleep_ms(attempt.to_i64 * 250)
+      _ = cancel.check()?
+    end
+    res = src.read_exact_at(buf, offset.to_i64)
+    match res
+    when .ok(n)
+      return Result[Usize, String].ok(n)
+    when .err(e)
+      last_err = e
+      if is_fatal_io_error(e) or str.contains(e, "unexpected EOF")
+        return Result[Usize, String].err(e)
+      end
+    end
+    attempt += 1
+  end
+  Result[Usize, String].err(last_err)
+end
+
+def read_stream_full_or_eof(rs: RawStream, buf: Slice[U8]) -> Result[Usize, String]
+  total: Usize = 0
+  while total < buf.len
+    n = rs.read(buf.slice(total, buf.len))?
+    if n == 0
+      break
+    end
+    total += n
+  end
+  Result[Usize, String].ok(total)
+end
+
+def write_raw_stream(
+  cancel: CancelToken,
+  img_path: String,
+  dst: BlockDev,
+  max_capacity: U64,
+  sector_size_in: U32,
+  sink: ProgressSink
+) -> Result[RawWriteResult, String]
+  sector_size = sector_size_in
+  if sector_size == 0
+    sector_size = 512
+  end
+  rs = stream.open_raw_stream(img_path)?
+  defer rs.close()
+
+  total_expected: U64 = 0
+  if rs.expected_size > 0
+    total_expected = rs.expected_size.to_u64
+    if max_capacity > 0 and total_expected > max_capacity
+      return Result[RawWriteResult, String].err("image (#{dtype.format_bytes(total_expected)}) is larger than target USB drive (#{dtype.format_bytes(max_capacity)})")
+    end
+  end
+
+  hasher = Sha256.new()
+  tracker = SpeedTracker.new(total_expected)
+  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  defer Heap.free_slice(buf)
+  written_bytes: U64 = 0
+  since_sync: U64 = 0
+
+  while true
+    _ = cancel.check()?
+    n = read_stream_full_or_eof(rs, buf)?
+    if n == 0
+      break
+    end
+    if max_capacity > 0 and written_bytes + n.to_u64 > max_capacity
+      return Result[RawWriteResult, String].err("decompressed image exceeds target drive capacity (#{dtype.format_bytes(max_capacity)})")
+    end
+
+    # Hash exact logical image bytes before any trailing sector padding.
+    hasher.update(buf.slice(0, n))
+
+    write_len = n
+    sec_u = sector_size.to_usize
+    rem = n % sec_u
+    if rem != 0
+      pad = sec_u - rem
+      if n + pad <= buf.len
+        pi: Usize = 0
+        while pi < pad
+          buf[n + pi] = 0
+          pi += 1
+        end
+        write_len = n + pad
+      end
+    end
+
+    _ = write_with_recovery(cancel, dst, written_bytes, buf.slice(0, write_len), sink)?
+    written_bytes += n.to_u64
+    since_sync += write_len.to_u64
+    if since_sync >= raw_sync_interval
+      _ = dst.sync()?
+      since_sync = 0
+    end
+
+    if tracker.should_emit(false)
+      spd = tracker.speed(written_bytes)
+      sink.emit(ProgressEvent.new(
+        "flashing",
+        written_bytes,
+        total_expected,
+        spd,
+        tracker.percent(written_bytes),
+        "Flashing #{dtype.format_bytes(written_bytes)} (#{dtype.format_bytes(spd.to_u64)}/s)"
+      ))
+    end
+  end
+
+  sum = hasher.finish_hex()
+  sink.emit(ProgressEvent.new(
+    "flashing",
+    written_bytes,
+    written_bytes,
+    tracker.speed(written_bytes),
+    100.0,
+    "Wrote #{dtype.format_bytes(written_bytes)}",
+    sum
+  ))
+  Result[RawWriteResult, String].ok(RawWriteResult.new(sum, written_bytes))
+end
+
+def verify_raw_read_back(
+  cancel: CancelToken,
+  src: BlockDev,
+  written_bytes: U64,
+  expected_hex: String,
+  sink: ProgressSink
+) -> Result[Bool, String]
+  hasher = Sha256.new()
+  tracker = SpeedTracker.new(written_bytes)
+  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  defer Heap.free_slice(buf)
+  verified: U64 = 0
+
+  while verified < written_bytes
+    _ = cancel.check()?
+    want = buf.len.to_u64
+    rem = written_bytes - verified
+    if want > rem
+      want = rem
+    end
+    n = read_with_recovery(cancel, src, verified, buf.slice(0, want.to_usize), sink)?
+    hasher.update(buf.slice(0, n))
+    verified += n.to_u64
+    if tracker.should_emit(false)
+      spd = tracker.speed(verified)
+      sink.emit(ProgressEvent.new(
+        "verifying",
+        verified,
+        written_bytes,
+        spd,
+        tracker.percent(verified),
+        "Verifying SHA-256 #{dtype.format_bytes(verified)} / #{dtype.format_bytes(written_bytes)} (#{dtype.format_bytes(spd.to_u64)}/s)"
+      ))
+    end
+  end
+
+  got_hex = hasher.finish_hex()
+  if got_hex != expected_hex
+    return Result[Bool, String].err("SHA-256 verification failed: wrote #{expected_hex}, read back #{got_hex}")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def verify_image_against_device(
+  cancel: CancelToken,
+  img_path: String,
+  dev_path: String,
+  include_fixed: Bool,
+  sink: ProgressSink
+) -> Result[String, String]
+  drv = device.find_by_path(dev_path, ListOptions.new(include_fixed))?
+  rs = stream.open_raw_stream(img_path)?
+  defer rs.close()
+
+  h = Sha256.new()
+  buf = Heap.alloc_slice[U8](raw_chunk_size)
+  defer Heap.free_slice(buf)
+  total: U64 = 0
+  while true
+    _ = cancel.check()?
+    n = rs.read(buf)?
+    if n == 0
+      break
+    end
+    h.update(buf.slice(0, n))
+    total += n.to_u64
+  end
+  expected = h.finish_hex()
+
+  rf = device.open_raw_read(drv)?
+  defer rf.close()
+  _ = device.flush_read_cache(rf)
+  _ = verify_raw_read_back(cancel, block.from_file(rf, drv.size_bytes.to_i64), total, expected, sink)?
+  Result[String, String].ok(expected)
+end
+
+def flash_raw_to_drive(
+  cancel: CancelToken,
+  spec: JobSpec,
+  info: ImageInfo,
+  drv: Drive,
+  sink: ProgressSink
+) -> Result[Bool, String]
+  _ = info
+  f = device.open_raw_write(drv)?
+  dev = block.from_file(f, drv.size_bytes.to_i64)
+
+  sink.emit(ProgressEvent.new("prepare", 0, 0, 0.0, 0.0, "Clearing old partition tables and backup GPT metadata..."))
+  w_res = gpt.wipe_partition_tables(dev, drv.size_bytes, drv.sector_size)
+  match w_res
+  when .ok(_)
+  when .err(e)
+    f.close()
+    return Result[Bool, String].err("clear old partition tables: #{e}")
+  end
+
+  wr_res = write_raw_stream(cancel, spec.image_path, dev, drv.size_bytes, drv.sector_size, sink)
+  wr = RawWriteResult.new("", 0)
+  match wr_res
+  when .ok(r)
+    wr = r
+  when .err(e)
+    f.close()
+    return Result[Bool, String].err(e)
+  end
+
+  sink.emit(ProgressEvent.new("sync", wr.written_bytes, wr.written_bytes, 0.0, 100.0, "Flushing device caches..."))
+  s_res = f.sync()
+  match s_res
+  when .ok(_)
+  when .err(e)
+    f.close()
+    return Result[Bool, String].err("sync target device: #{e}")
+  end
+  f.close()
+
+  if spec.verify
+    rf = device.open_raw_read(drv)?
+    _ = device.flush_read_cache(rf)
+    v_res = verify_raw_read_back(cancel, block.from_file(rf, drv.size_bytes.to_i64), wr.written_bytes, wr.sha256_hex, sink)
+    rf.close()
+    match v_res
+    when .ok(_)
+    when .err(e)
+      return Result[Bool, String].err(e)
+    end
+  end
+
+  # Relocate Backup GPT & Protective MBR to end of USB drive for hybrid GPT ISOs.
+  gf = device.open_raw_write(drv)?
+  gdev = block.from_file(gf, drv.size_bytes.to_i64)
+  rel_res = gpt.relocate_backup_gpt(gdev, drv.size_bytes, drv.sector_size)
+  match rel_res
+  when .ok(relocated)
+    if relocated
+      sink.emit(ProgressEvent.new("partition", wr.written_bytes, wr.written_bytes, 0.0, 100.0, "Relocated Backup GPT to end of USB drive for UEFI compatibility"))
+      gs_res = gf.sync()
+      match gs_res
+      when .ok(_)
+      when .err(e)
+        gf.close()
+        return Result[Bool, String].err("sync relocated GPT: #{e}")
+      end
+    end
+  when .err(e)
+    gf.close()
+    return Result[Bool, String].err("relocate backup GPT: #{e}")
+  end
+  gf.close()
+
+  _ = device.reread_partition_table_path(drv.device_path)
+
+  sink.emit(ProgressEvent.new(
+    "complete",
+    wr.written_bytes,
+    wr.written_bytes,
+    0.0,
+    100.0,
+    "Flash complete (#{dtype.format_bytes(wr.written_bytes)})",
+    wr.sha256_hex,
+    true
+  ))
+  Result[Bool, String].ok(true)
+end

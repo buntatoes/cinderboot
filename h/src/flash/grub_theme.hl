@@ -1,0 +1,581 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Procedural GRUB2 graphical theme renderer (6 color schemes, 1280x720 backdrop,
+# flame emblem, 9-slice menu boxes, and theme.txt) in pure H.
+
+import "std/result"
+import "std/math" as math
+import "std/str" as str
+import "std/io"
+import "src/png/png" as png
+
+struct Rgba
+  r: U8
+  g: U8
+  b: U8
+  a: U8
+end
+
+class MultibootTheme
+  id: String
+  name: String
+  color_normal: String
+  color_high: String
+  menu_normal: String
+  menu_highlight: String
+
+  def initialize(
+    @id: String,
+    @name: String,
+    @color_normal: String,
+    @color_high: String,
+    @menu_normal: String,
+    @menu_highlight: String
+  )
+  end
+end
+
+class GrubPalette
+  bg_top: Rgba
+  bg_bottom: Rgba
+  glow: Rgba
+  card_bg: Rgba
+  card_border: Rgba
+  accent: Rgba
+  accent_hi: Rgba
+  select_bg: Rgba
+  text: Rgba
+  muted: Rgba
+  subtle: Rgba
+  hex_bg: String
+  hex_card: String
+  hex_border: String
+  hex_accent: String
+  hex_text: String
+  hex_selected: String
+  hex_muted: String
+  hex_subtle: String
+
+  def initialize(
+    @bg_top: Rgba,
+    @bg_bottom: Rgba,
+    @glow: Rgba,
+    @card_bg: Rgba,
+    @card_border: Rgba,
+    @accent: Rgba,
+    @accent_hi: Rgba,
+    @select_bg: Rgba,
+    @text: Rgba,
+    @muted: Rgba,
+    @subtle: Rgba,
+    @hex_bg: String,
+    @hex_card: String,
+    @hex_border: String,
+    @hex_accent: String,
+    @hex_text: String,
+    @hex_selected: String,
+    @hex_muted: String,
+    @hex_subtle: String
+  )
+  end
+end
+
+class GrubThemeFile
+  name: String
+  data: Array[U8]
+
+  def initialize(@name: String, @data: Array[U8])
+  end
+end
+
+class GrubThemeAssets
+  theme_txt: String
+  files: Array[GrubThemeFile]
+
+  def initialize(@theme_txt: String, @files: Array[GrubThemeFile])
+  end
+end
+
+def resolve_multiboot_theme(name: String) -> MultibootTheme
+  k = str.to_lower(str.trim(name))
+  if k == "omarchy" or k == "tokyo-night" or k == "cyan"
+    return MultibootTheme.new("omarchy", "Omarchy", "light-gray/black", "black/cyan", "light-gray/black", "black/cyan")
+  elsif k == "nord" or k == "blue"
+    return MultibootTheme.new("nord", "Nord", "white/black", "white/blue", "white/black", "white/blue")
+  elsif k == "catppuccin" or k == "mauve"
+    return MultibootTheme.new("catppuccin", "Catppuccin", "light-gray/black", "white/magenta", "light-gray/black", "white/magenta")
+  elsif k == "gruvbox" or k == "amber"
+    return MultibootTheme.new("gruvbox", "Gruvbox", "light-gray/black", "black/brown", "light-gray/black", "black/brown")
+  elsif k == "classic" or k == "mono" or k == "monochrome"
+    return MultibootTheme.new("classic", "Classic", "light-gray/black", "black/light-gray", "light-gray/black", "black/light-gray")
+  end
+  MultibootTheme.new("cinder", "Cinder Ember", "light-gray/black", "white/red", "light-gray/black", "white/red")
+end
+
+def palette_for_theme(theme: MultibootTheme) -> GrubPalette
+  if theme.id == "omarchy"
+    return GrubPalette.new(
+      Rgba.new(0x13, 0x16, 0x24, 0xFF),
+      Rgba.new(0x0b, 0x0d, 0x16, 0xFF),
+      Rgba.new(0x7d, 0xcf, 0xff, 0xFF),
+      Rgba.new(0x1a, 0x1e, 0x30, 0xE6),
+      Rgba.new(0x2f, 0x37, 0x56, 0xFF),
+      Rgba.new(0x7d, 0xcf, 0xff, 0xFF),
+      Rgba.new(0xb4, 0xf9, 0xf8, 0xFF),
+      Rgba.new(0x22, 0x30, 0x4c, 0xF0),
+      Rgba.new(0xc0, 0xca, 0xf5, 0xFF),
+      Rgba.new(0x7a, 0x86, 0xb6, 0xFF),
+      Rgba.new(0x56, 0x5f, 0x89, 0xFF),
+      "#0b0d16", "#1a1e30", "#2f3756", "#7dcfff", "#c0caf5", "#ffffff", "#7a86b6", "#565f89"
+    )
+  elsif theme.id == "nord"
+    return GrubPalette.new(
+      Rgba.new(0x2e, 0x34, 0x40, 0xFF),
+      Rgba.new(0x1f, 0x24, 0x2e, 0xFF),
+      Rgba.new(0x88, 0xc0, 0xd0, 0xFF),
+      Rgba.new(0x36, 0x3e, 0x4d, 0xE6),
+      Rgba.new(0x4c, 0x56, 0x6a, 0xFF),
+      Rgba.new(0x88, 0xc0, 0xd0, 0xFF),
+      Rgba.new(0x8f, 0xbc, 0xbb, 0xFF),
+      Rgba.new(0x3d, 0x4e, 0x66, 0xF0),
+      Rgba.new(0xd8, 0xde, 0xe9, 0xFF),
+      Rgba.new(0x9a, 0xa5, 0xb8, 0xFF),
+      Rgba.new(0x6c, 0x77, 0x8c, 0xFF),
+      "#1f242e", "#363e4d", "#4c566a", "#88c0d0", "#d8dee9", "#eceff4", "#9aa5b8", "#6c778c"
+    )
+  elsif theme.id == "catppuccin"
+    return GrubPalette.new(
+      Rgba.new(0x1e, 0x1e, 0x2e, 0xFF),
+      Rgba.new(0x11, 0x11, 0x1b, 0xFF),
+      Rgba.new(0xcb, 0xa6, 0xf7, 0xFF),
+      Rgba.new(0x26, 0x26, 0x3a, 0xE6),
+      Rgba.new(0x45, 0x47, 0x5a, 0xFF),
+      Rgba.new(0xcb, 0xa6, 0xf7, 0xFF),
+      Rgba.new(0xf5, 0xc2, 0xe7, 0xFF),
+      Rgba.new(0x39, 0x2e, 0x52, 0xF0),
+      Rgba.new(0xcd, 0xd6, 0xf4, 0xFF),
+      Rgba.new(0xa6, 0xad, 0xc8, 0xFF),
+      Rgba.new(0x6c, 0x70, 0x86, 0xFF),
+      "#11111b", "#26263a", "#45475a", "#cba6f7", "#cdd6f4", "#ffffff", "#a6adc8", "#6c7086"
+    )
+  elsif theme.id == "gruvbox"
+    return GrubPalette.new(
+      Rgba.new(0x28, 0x28, 0x28, 0xFF),
+      Rgba.new(0x1d, 0x20, 0x21, 0xFF),
+      Rgba.new(0xfa, 0xbd, 0x2f, 0xFF),
+      Rgba.new(0x32, 0x30, 0x2f, 0xE6),
+      Rgba.new(0x50, 0x49, 0x45, 0xFF),
+      Rgba.new(0xfa, 0xbd, 0x2f, 0xFF),
+      Rgba.new(0xfe, 0x80, 0x19, 0xFF),
+      Rgba.new(0x4c, 0x3d, 0x28, 0xF0),
+      Rgba.new(0xeb, 0xdb, 0xb2, 0xFF),
+      Rgba.new(0xbd, 0xae, 0x93, 0xFF),
+      Rgba.new(0x92, 0x83, 0x74, 0xFF),
+      "#1d2021", "#32302f", "#504945", "#fabd2f", "#ebdbb2", "#fbf1c7", "#bdae93", "#928374"
+    )
+  elsif theme.id == "classic"
+    return GrubPalette.new(
+      Rgba.new(0x16, 0x18, 0x1d, 0xFF),
+      Rgba.new(0x0c, 0x0d, 0x10, 0xFF),
+      Rgba.new(0xa0, 0xa8, 0xb8, 0xFF),
+      Rgba.new(0x1d, 0x20, 0x26, 0xE6),
+      Rgba.new(0x3a, 0x40, 0x4c, 0xFF),
+      Rgba.new(0xd8, 0xdc, 0xe4, 0xFF),
+      Rgba.new(0xff, 0xff, 0xff, 0xFF),
+      Rgba.new(0x34, 0x3a, 0x46, 0xF0),
+      Rgba.new(0xd8, 0xdc, 0xe4, 0xFF),
+      Rgba.new(0x94, 0x9c, 0xaa, 0xFF),
+      Rgba.new(0x64, 0x6c, 0x7a, 0xFF),
+      "#0c0d10", "#1d2026", "#3a404c", "#d8dce4", "#d8dce4", "#ffffff", "#949caa", "#646c7a"
+    )
+  end
+  GrubPalette.new(
+    Rgba.new(0x16, 0x17, 0x22, 0xFF),
+    Rgba.new(0x0b, 0x0c, 0x12, 0xFF),
+    Rgba.new(0xff, 0x6b, 0x2b, 0xFF),
+    Rgba.new(0x18, 0x1a, 0x26, 0xE6),
+    Rgba.new(0x2c, 0x30, 0x44, 0xFF),
+    Rgba.new(0xff, 0x6b, 0x2b, 0xFF),
+    Rgba.new(0xff, 0xa8, 0x4c, 0xFF),
+    Rgba.new(0x3b, 0x21, 0x1c, 0xF2),
+    Rgba.new(0xe6, 0xe9, 0xf2, 0xFF),
+    Rgba.new(0x98, 0xa0, 0xb5, 0xFF),
+    Rgba.new(0x63, 0x6b, 0x82, 0xFF),
+    "#0b0c12", "#181a26", "#2c3044", "#ff6b2b", "#e6e9f2", "#ffffff", "#98a0b5", "#636b82"
+  )
+end
+
+@[nogc]
+def lerp_f(a: F64, b: F64, t: F64) -> F64
+  a + (b - a) * t
+end
+
+@[nogc]
+def clamp_01(v: F64) -> F64
+  if v < 0.0
+    return 0.0
+  end
+  if v > 1.0
+    return 1.0
+  end
+  v
+end
+
+@[nogc]
+def clamp_u8(v: F64) -> U8
+  if v <= 0.0
+    return 0
+  end
+  if v >= 255.0
+    return 255
+  end
+  (v + 0.5).to_i64.to_u8
+end
+
+@[nogc]
+def blend_rgba(a: Rgba, b: Rgba, t: F64) -> Rgba
+  Rgba.new(
+    clamp_u8(lerp_f(a.r.to_f64, b.r.to_f64, t)),
+    clamp_u8(lerp_f(a.g.to_f64, b.g.to_f64, t)),
+    clamp_u8(lerp_f(a.b.to_f64, b.b.to_f64, t)),
+    clamp_u8(lerp_f(a.a.to_f64, b.a.to_f64, t))
+  )
+end
+
+def blend_pixel(img: RgbaImage, x: U32, y: U32, c: Rgba, alpha: F64) -> Void
+  if alpha <= 0.0
+    return
+  end
+  r = clamp_u8(lerp_f(img.get_r(x, y).to_f64, c.r.to_f64, alpha))
+  g = clamp_u8(lerp_f(img.get_g(x, y).to_f64, c.g.to_f64, alpha))
+  b = clamp_u8(lerp_f(img.get_b(x, y).to_f64, c.b.to_f64, alpha))
+  img.set_rgba(x, y, r, g, b, 0xFF)
+end
+
+def draw_flame_emblem(img: RgbaImage, cx: I32, cy: I32, radius: I32, outer: Rgba, inner: Rgba) -> Void
+  pi: F64 = 3.14159265358979323846
+  rf = radius.to_f64
+  y = cy - radius - 4
+  while y <= cy + radius + 4
+    if y >= 0 and y < img.height.to_i32
+      x = cx - radius - 4
+      while x <= cx + radius + 4
+        if x >= 0 and x < img.width.to_i32
+          nx = (x - cx).to_f64 / rf
+          ny = (y - cy).to_f64 / rf
+          if ny >= -1.15 and ny <= 1.05
+            t = (ny + 1.1) / 2.1
+            if t > 0.0 and t < 1.0
+              inner_term = math.max_f64(0.0, 1.0 - math.pow_f64(t, 2.4))
+              half_w = 0.88 * math.pow_f64(t, 0.75) * math.sqrt(inner_term)
+              center_shift = 0.10 * math.sin(t * pi * 1.3) * (1.0 - t)
+              dist = math.abs_f64(nx - center_shift) - half_w
+              if dist < 0.06
+                cov = clamp_01((0.06 - dist) / 0.12)
+                col = outer
+                core_ny = (ny - 0.18) / 0.58
+                core_nx = (nx + 0.03) / 0.45
+                core_dist = math.sqrt(core_nx * core_nx + core_ny * core_ny)
+                if core_dist < 1.0
+                  mix = clamp_01((1.0 - core_dist) * 1.4)
+                  col = blend_rgba(outer, inner, mix)
+                end
+                blend_pixel(img, x.to_u32, y.to_u32, col, cov)
+              end
+            end
+          end
+        end
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+def render_grub_background_png(pal: GrubPalette) -> Result[Array[U8], String]
+  w: U32 = 1280
+  h: U32 = 720
+  img = RgbaImage.new(w, h)
+  defer img.close()
+
+  glow_cx = w.to_f64 * 0.5
+  glow_cy = h.to_f64 * 0.14
+  glow_rx = w.to_f64 * 0.42
+  glow_ry = h.to_f64 * 0.34
+
+  y: U32 = 0
+  while y < h
+    ty = y.to_f64 / (h - 1).to_f64
+    base_r = lerp_f(pal.bg_top.r.to_f64, pal.bg_bottom.r.to_f64, ty)
+    base_g = lerp_f(pal.bg_top.g.to_f64, pal.bg_bottom.g.to_f64, ty)
+    base_b = lerp_f(pal.bg_top.b.to_f64, pal.bg_bottom.b.to_f64, ty)
+
+    dy = (y.to_f64 - glow_cy) / glow_ry
+    dy2 = dy * dy
+
+    x: U32 = 0
+    while x < w
+      dx = (x.to_f64 - glow_cx) / glow_rx
+      dist2 = dx * dx + dy2
+      r = base_r
+      g = base_g
+      b = base_b
+      if dist2 < 1.0
+        falloff = 1.0 - math.sqrt(dist2)
+        alpha = falloff * falloff * 0.16
+        r = lerp_f(r, pal.glow.r.to_f64, alpha)
+        g = lerp_f(g, pal.glow.g.to_f64, alpha)
+        b = lerp_f(b, pal.glow.b.to_f64, alpha)
+      end
+      if y < 2
+        edge_fade = 1.0 - math.abs_f64((x.to_f64 / (w - 1).to_f64) * 2.0 - 1.0)
+        a = 0.25 + 0.75 * edge_fade
+        r = lerp_f(r, pal.accent.r.to_f64, a)
+        g = lerp_f(g, pal.accent.g.to_f64, a)
+        b = lerp_f(b, pal.accent.b.to_f64, a)
+      end
+      img.set_rgba(x, y, clamp_u8(r), clamp_u8(g), clamp_u8(b), 0xFF)
+      x += 1
+    end
+    y += 1
+  end
+
+  draw_flame_emblem(img, 640, 56, 26, pal.accent, pal.accent_hi)
+  png.encode_image(img)
+end
+
+def render_corner_slice(
+  edge: U32,
+  flip_x: Bool,
+  flip_y: Bool,
+  fill: Rgba,
+  border: Rgba,
+  left_bar: Rgba,
+  accent_left: Bool
+) -> Result[Array[U8], String]
+  im = RgbaImage.new(edge, edge)
+  defer im.close()
+  rf = edge.to_f64 - 0.5
+  y: U32 = 0
+  while y < edge
+    x: U32 = 0
+    while x < edge
+      lx = x
+      ly = y
+      if flip_x
+        lx = edge - 1 - x
+      end
+      if flip_y
+        ly = edge - 1 - y
+      end
+      dx = (edge - 1 - lx).to_f64 + 0.5
+      dy = (edge - 1 - ly).to_f64 + 0.5
+      dist = math.sqrt(dx * dx + dy * dy)
+      if dist > rf
+        im.set_rgba(x, y, 0, 0, 0, 0)
+      elsif accent_left and !flip_x and x < 3
+        im.set_rgba(x, y, left_bar.r, left_bar.g, left_bar.b, left_bar.a)
+      elsif dist >= rf - 1.2
+        im.set_rgba(x, y, border.r, border.g, border.b, border.a)
+      else
+        im.set_rgba(x, y, fill.r, fill.g, fill.b, fill.a)
+      end
+      x += 1
+    end
+    y += 1
+  end
+  png.encode_image(im)
+end
+
+def add_nine_slice_box(
+  files: Array[GrubThemeFile],
+  prefix: String,
+  fill: Rgba,
+  border: Rgba,
+  left_bar: Rgba,
+  accent_left: Bool
+) -> Result[Bool, String]
+  edge: U32 = 6
+  center: U32 = 8
+
+  # Center
+  im_c = RgbaImage.new(center, center)
+  defer im_c.close()
+  y: U32 = 0
+  while y < center
+    x: U32 = 0
+    while x < center
+      im_c.set_rgba(x, y, fill.r, fill.g, fill.b, fill.a)
+      x += 1
+    end
+    y += 1
+  end
+  files.push(GrubThemeFile.new("#{prefix}_c.png", png.encode_image(im_c)?))
+
+  # North
+  im_n = RgbaImage.new(center, edge)
+  defer im_n.close()
+  y = 0
+  while y < edge
+    c = fill
+    if y == 0
+      c = border
+    end
+    x: U32 = 0
+    while x < center
+      im_n.set_rgba(x, y, c.r, c.g, c.b, c.a)
+      x += 1
+    end
+    y += 1
+  end
+  files.push(GrubThemeFile.new("#{prefix}_n.png", png.encode_image(im_n)?))
+
+  # South
+  im_s = RgbaImage.new(center, edge)
+  defer im_s.close()
+  y = 0
+  while y < edge
+    c = fill
+    if y == edge - 1
+      c = border
+    end
+    x: U32 = 0
+    while x < center
+      im_s.set_rgba(x, y, c.r, c.g, c.b, c.a)
+      x += 1
+    end
+    y += 1
+  end
+  files.push(GrubThemeFile.new("#{prefix}_s.png", png.encode_image(im_s)?))
+
+  # West
+  im_w = RgbaImage.new(edge, center)
+  defer im_w.close()
+  y = 0
+  while y < center
+    x: U32 = 0
+    while x < edge
+      c = fill
+      if accent_left and x < 3
+        c = left_bar
+      elsif x == 0
+        c = border
+      end
+      im_w.set_rgba(x, y, c.r, c.g, c.b, c.a)
+      x += 1
+    end
+    y += 1
+  end
+  files.push(GrubThemeFile.new("#{prefix}_w.png", png.encode_image(im_w)?))
+
+  # East
+  im_e = RgbaImage.new(edge, center)
+  defer im_e.close()
+  y = 0
+  while y < center
+    x: U32 = 0
+    while x < edge
+      c = fill
+      if x == edge - 1
+        c = border
+      end
+      im_e.set_rgba(x, y, c.r, c.g, c.b, c.a)
+      x += 1
+    end
+    y += 1
+  end
+  files.push(GrubThemeFile.new("#{prefix}_e.png", png.encode_image(im_e)?))
+
+  # Corners (nw, ne, sw, se)
+  files.push(GrubThemeFile.new("#{prefix}_nw.png", render_corner_slice(edge, false, false, fill, border, left_bar, accent_left)?))
+  files.push(GrubThemeFile.new("#{prefix}_ne.png", render_corner_slice(edge, true, false, fill, border, left_bar, accent_left)?))
+  files.push(GrubThemeFile.new("#{prefix}_sw.png", render_corner_slice(edge, false, true, fill, border, left_bar, accent_left)?))
+  files.push(GrubThemeFile.new("#{prefix}_se.png", render_corner_slice(edge, true, true, fill, border, left_bar, accent_left)?))
+  Result[Bool, String].ok(true)
+end
+
+def build_grub_theme_assets(theme: MultibootTheme, timeout_sec: I32) -> Result[GrubThemeAssets, String]
+  pal = palette_for_theme(theme)
+  files = Array[GrubThemeFile].new()
+
+  bg_png = render_grub_background_png(pal)?
+  files.push(GrubThemeFile.new("background.png", bg_png))
+
+  _ = add_nine_slice_box(files, "menu", pal.card_bg, pal.card_border, Rgba.new(0, 0, 0, 0), false)?
+  _ = add_nine_slice_box(files, "select", pal.select_bg, pal.accent, pal.accent, true)?
+
+  b = ByteBuf.new()
+  b.write_str("# Cinderboot Graphical UEFI Theme\n")
+  b.write_str("title-text: \"\"\n")
+  b.write_str("desktop-image: \"background.png\"\n")
+  b.write_str("desktop-color: \"#{pal.hex_bg}\"\n")
+  b.write_str("terminal-left: \"10%\"\n")
+  b.write_str("terminal-top: \"12%\"\n")
+  b.write_str("terminal-width: \"80%\"\n")
+  b.write_str("terminal-height: \"76%\"\n")
+  b.write_str("terminal-border: \"0\"\n\n")
+
+  b.write_str("+ label {\n")
+  b.write_str("  top = 14%\n")
+  b.write_str("  left = 0%\n")
+  b.write_str("  width = 100%\n")
+  b.write_str("  align = \"center\"\n")
+  b.write_str("  text = \"C I N D E R B O O T\"\n")
+  b.write_str("  color = \"#{pal.hex_accent}\"\n")
+  b.write_str("}\n\n")
+
+  b.write_str("+ label {\n")
+  b.write_str("  top = 19%\n")
+  b.write_str("  left = 0%\n")
+  b.write_str("  width = 100%\n")
+  b.write_str("  align = \"center\"\n")
+  b.write_str("  text = \"UEFI MULTI-DISTRO BOOT MANAGER  |  #{str.to_upper(theme.name)}\"\n")
+  b.write_str("  color = \"#{pal.hex_muted}\"\n")
+  b.write_str("}\n\n")
+
+  b.write_str("+ boot_menu {\n")
+  b.write_str("  left = 18%\n")
+  b.write_str("  top = 25%\n")
+  b.write_str("  width = 64%\n")
+  b.write_str("  height = 53%\n")
+  b.write_str("  item_color = \"#{pal.hex_text}\"\n")
+  b.write_str("  selected_item_color = \"#{pal.hex_selected}\"\n")
+  b.write_str("  item_height = 40\n")
+  b.write_str("  item_padding = 14\n")
+  b.write_str("  item_spacing = 8\n")
+  b.write_str("  icon_width = 0\n")
+  b.write_str("  icon_height = 0\n")
+  b.write_str("  item_icon_space = 0\n")
+  b.write_str("  menu_pixmap_style = \"menu_*.png\"\n")
+  b.write_str("  selected_item_pixmap_style = \"select_*.png\"\n")
+  b.write_str("  scrollbar = true\n")
+  b.write_str("  scrollbar_width = 6\n")
+  b.write_str("  scrollbar_thumb = \"select_*.png\"\n")
+  b.write_str("}\n\n")
+
+  if timeout_sec > 0
+    b.write_str("+ progress_bar {\n")
+    b.write_str("  id = \"__timeout__\"\n")
+    b.write_str("  left = 18%\n")
+    b.write_str("  top = 82%\n")
+    b.write_str("  width = 64%\n")
+    b.write_str("  height = 20\n")
+    b.write_str("  show_text = true\n")
+    b.write_str("  text = \"Booting selected OS in %d seconds...\"\n")
+    b.write_str("  text_color = \"#{pal.hex_selected}\"\n")
+    b.write_str("  fg_color = \"#{pal.hex_accent}\"\n")
+    b.write_str("  bg_color = \"#{pal.hex_card}\"\n")
+    b.write_str("  border_color = \"#{pal.hex_border}\"\n")
+    b.write_str("}\n\n")
+  end
+
+  b.write_str("+ label {\n")
+  b.write_str("  top = 89%\n")
+  b.write_str("  left = 0%\n")
+  b.write_str("  width = 100%\n")
+  b.write_str("  align = \"center\"\n")
+  b.write_str("  text = \"Up/Down: Select   Enter: Boot   E: Edit Entry   C: GRUB Console\"\n")
+  b.write_str("  color = \"#{pal.hex_subtle}\"\n")
+  b.write_str("}\n")
+
+  Result[GrubThemeAssets, String].ok(GrubThemeAssets.new(b.to_string(), files))
+end

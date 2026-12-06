@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Unit and end-to-end virtual-disk tests for flash engine (raw, verify, cancel,
+# GRUB2 graphical themes, multiboot GPT/ESP/shared-data, and JSON IPC codecs).
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/binary" as binary
+import "std/str" as str
+import "std/result"
+import "src/io/block" as block
+import "src/fs/gpt" as gpt
+import "src/fs/fat32" as fat32
+import "src/fs/fatread" as fatread
+import "src/unattend/unattend" as unattend
+import "src/flash/job" as job
+import "src/flash/raw" as raw
+import "src/flash/grub_theme" as gtheme
+import "src/flash/multiboot" as multiboot
+import "src/elevate/elevate" as elevate
+
+def copy_str_into(dst: Slice[U8], off: Usize, s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    dst[off + i] = s[i]
+    i += 1
+  end
+end
+
+def write_iso_rr_rec(dst: Slice[U8], off: Usize, lba: U32, length: U32, is_dir: Bool, iso_name: String, rr_name: String) -> Usize
+  name_len = iso_name.len
+  su_start = 33 + name_len
+  if (su_start & 1) != 0
+    su_start += 1
+  end
+  nm_len = 5 + rr_name.len
+  rec_len = su_start + nm_len
+  if (rec_len & 1) != 0
+    rec_len += 1
+  end
+  dst[off] = rec_len.to_u8
+  binary.put_u32_le(dst, off + 2, lba)
+  binary.put_u32_le(dst, off + 10, length)
+  if is_dir
+    dst[off + 25] = 0x02
+  end
+  dst[off + 32] = name_len.to_u8
+  copy_str_into(dst, off + 33, iso_name)
+  dst[off + su_start] = 78
+  dst[off + su_start + 1] = 77
+  dst[off + su_start + 2] = nm_len.to_u8
+  dst[off + su_start + 3] = 1
+  dst[off + su_start + 4] = 0
+  copy_str_into(dst, off + su_start + 5, rr_name)
+  rec_len
+end
+
+def build_synthetic_ubuntu_iso(path_out: String) -> Bool
+  sec: Usize = 2048
+  img_len: Usize = 81920
+  img = Heap.alloc_slice[U8](img_len)
+  defer Heap.free_slice(img)
+
+  # Sector 16: PVD
+  pvd = 16 * sec
+  img[pvd] = 1
+  copy_str_into(img, pvd + 1, "CD001")
+  img[pvd + 6] = 1
+  copy_str_into(img, pvd + 40, "UBUNTU_24_04                    ")
+  binary.put_u32_le(img, pvd + 158, 18)
+  binary.put_u32_le(img, pvd + 166, 2048)
+  copy_str_into(img, pvd + 830, "2024042512000000")
+
+  # Sector 17: Terminator
+  img[17 * sec] = 255
+  copy_str_into(img, 17 * sec + 1, "CD001")
+
+  # Root dir (sector 18): casper(19), boot(20), EFI(21)
+  r = 18 * sec
+  dot = StaticArray[U8, 1].zero()
+  p = write_iso_rr_rec(img, r, 18, 2048, true, dot.as_slice.to_string, "")
+  p += write_iso_rr_rec(img, r + p, 19, 2048, true, "CASPER", "casper")
+  p += write_iso_rr_rec(img, r + p, 20, 2048, true, "BOOT", "boot")
+  _ = write_iso_rr_rec(img, r + p, 21, 2048, true, "EFI", "EFI")
+
+  # casper (19): vmlinuz(24), initrd(25), filesystem.squashfs(26)
+  c = 19 * sec
+  cp = write_iso_rr_rec(img, c, 24, 14, false, "VMLINUZ.;1", "vmlinuz")
+  cp += write_iso_rr_rec(img, c + cp, 25, 13, false, "INITRD.;1", "initrd")
+  _ = write_iso_rr_rec(img, c + cp, 26, 16, false, "SQUASHFS.;1", "filesystem.squashfs")
+  copy_str_into(img, 24 * sec, "UBUNTU-VMLINUZ")
+  copy_str_into(img, 25 * sec, "UBUNTU-INITRD")
+  copy_str_into(img, 26 * sec, "UBUNTU-SQUASHFS!")
+
+  # boot (20) -> grub (22) -> grub.cfg (27) + unicode.pf2 (28)
+  _ = write_iso_rr_rec(img, 20 * sec, 22, 2048, true, "GRUB", "grub")
+  grub_cfg = "menuentry \"Try or Install Ubuntu\" {\n  linux /casper/vmlinuz boot=casper quiet splash ---\n  initrd /casper/initrd\n}\n"
+  font_blob = "FILE-PF2-FONT-DATA"
+  g = 22 * sec
+  gp = write_iso_rr_rec(img, g, 27, grub_cfg.len.to_u32, false, "GRUB.CFG;1", "grub.cfg")
+  _ = write_iso_rr_rec(img, g + gp, 28, font_blob.len.to_u32, false, "UNICODE.PF2;1", "unicode.pf2")
+  copy_str_into(img, 27 * sec, grub_cfg)
+  copy_str_into(img, 28 * sec, font_blob)
+
+  # EFI (21) -> BOOT (23) -> BOOTX64.EFI (29) + grubx64.efi (30)
+  _ = write_iso_rr_rec(img, 21 * sec, 23, 2048, true, "BOOT", "BOOT")
+  eb = 23 * sec
+  ep = write_iso_rr_rec(img, eb, 29, 12, false, "BOOTX64.EFI;1", "BOOTX64.EFI")
+  _ = write_iso_rr_rec(img, eb + ep, 30, 12, false, "GRUBX64.EFI;1", "grubx64.efi")
+  copy_str_into(img, 29 * sec, "MZ-SHIM-X64!")
+  copy_str_into(img, 30 * sec, "MZ-GRUB-X64!")
+
+  fs.write_bytes(path_out, img)
+end
+
+def build_synthetic_omarchy_iso(path_out: String) -> Bool
+  sec: Usize = 2048
+  img_len: Usize = 73728
+  img = Heap.alloc_slice[U8](img_len)
+  defer Heap.free_slice(img)
+
+  pvd = 16 * sec
+  img[pvd] = 1
+  copy_str_into(img, pvd + 1, "CD001")
+  img[pvd + 6] = 1
+  copy_str_into(img, pvd + 40, "OMARCHY_2026                    ")
+  binary.put_u32_le(img, pvd + 158, 18)
+  binary.put_u32_le(img, pvd + 166, 2048)
+  copy_str_into(img, pvd + 830, "2026040215300000")
+  img[17 * sec] = 255
+  copy_str_into(img, 17 * sec + 1, "CD001")
+
+  r = 18 * sec
+  dot = StaticArray[U8, 1].zero()
+  p = write_iso_rr_rec(img, r, 18, 2048, true, dot.as_slice.to_string, "")
+  p += write_iso_rr_rec(img, r + p, 19, 2048, true, "ARCH", "arch")
+  _ = write_iso_rr_rec(img, r + p, 22, 2048, true, "BOOT", "boot")
+
+  _ = write_iso_rr_rec(img, 19 * sec, 20, 2048, true, "BOOT", "boot")
+  ab = 20 * sec
+  ap = write_iso_rr_rec(img, ab, 24, 14, false, "VMLINUZ.;1", "vmlinuz-linux")
+  _ = write_iso_rr_rec(img, ab + ap, 25, 15, false, "INITRAMF.IMG;1", "initramfs-linux.img")
+  copy_str_into(img, 24 * sec, "OMARCHY-KERNEL")
+  copy_str_into(img, 25 * sec, "OMARCHY-INITRAM")
+
+  _ = write_iso_rr_rec(img, 22 * sec, 23, 2048, true, "LIMINE", "limine")
+  lim_cfg = "/Omarchy Live\n  protocol: linux\n  kernel_path: boot():/arch/boot/vmlinuz-linux\n  module_path: boot():/arch/boot/initramfs-linux.img\n  kernel_cmdline: archisobasedir=arch archisolabel=OMARCHY_2026 quiet splash\n"
+  _ = write_iso_rr_rec(img, 23 * sec, 26, lim_cfg.len.to_u32, false, "LIMINE.CNF;1", "limine.conf")
+  copy_str_into(img, 26 * sec, lim_cfg)
+
+  fs.write_bytes(path_out, img)
+end
+
+def test_job_spec_and_progress_event_json() -> Void
+  spec = JobSpec.new()
+  spec.image_path = "/tmp/ubuntu.iso"
+  spec.mode = job.mode_multiboot()
+  spec.device_path = "/dev/sdb"
+  spec.verify = true
+  spec.unattend = UnattendOptions.new(true, true, false, true, "Tester")
+  spec.multiboot = MultibootOptions.new("omarchy", 15, true, "MYDATA", false)
+
+  raw_json = job.job_spec_to_json_str(spec)
+  match job.parse_job_spec_json(raw_json)
+  when .ok(dec)
+    test.assert_eq_str(dec.image_path, "/tmp/ubuntu.iso", "spec image_path roundtrip")
+    test.assert_eq_str(dec.mode, "multiboot", "spec mode roundtrip")
+    test.assert_eq_str(dec.device_path, "/dev/sdb", "spec device_path roundtrip")
+    test.assert_eq_bool(dec.verify, true, "spec verify roundtrip")
+    test.assert_eq_str(dec.unattend.local_username, "Tester", "spec unattend username")
+    test.assert_eq_str(dec.multiboot.menu_theme, "omarchy", "spec multiboot theme")
+    test.assert_eq_i64(dec.multiboot.timeout_seconds.to_i64, 15, "spec multiboot timeout")
+    test.assert_eq_bool(dec.multiboot.create_data_part, true, "spec create_data_part")
+    test.assert_eq_str(dec.multiboot.data_part_label, "MYDATA", "spec data_part_label")
+  when .err(e)
+    test.fail("parse_job_spec_json failed: #{e}")
+  end
+
+  ev = ProgressEvent.new("flashing", 1024, 4096, 512.0, 25.0, "Flashing...", "abc123", false, "")
+  ev_json = job.progress_event_to_json_str(ev)
+  match job.parse_progress_event(ev_json)
+  when .ok(dev_ev)
+    test.assert_eq_str(dev_ev.phase, "flashing", "event phase")
+    test.assert_eq_i64(dev_ev.bytes_done.to_i64, 1024, "event bytes_done")
+    test.assert_eq_i64(dev_ev.bytes_total.to_i64, 4096, "event bytes_total")
+    test.assert_eq_str(dev_ev.sha256, "abc123", "event sha256")
+  when .err(e)
+    test.fail("parse_progress_event failed: #{e}")
+  end
+end
+
+def test_write_raw_stream_verify_and_cancel() -> Void
+  tmp_img = "#{fs.temp_dir()}/cinderboot_h_raw_src.img"
+  tmp_dst = "#{fs.temp_dir()}/cinderboot_h_raw_dst.img"
+  src_len: Usize = 262144
+  src_buf = Heap.alloc_slice[U8](src_len)
+  defer Heap.free_slice(src_buf)
+  i: Usize = 0
+  while i < src_len
+    src_buf[i] = ((i * 53 + 7) & 0xFF).to_u8
+    i += 1
+  end
+  test.assert(fs.write_bytes(tmp_img, src_buf), "write raw source img")
+  defer fs.remove(tmp_img)
+
+  match fs.open_create(tmp_dst)
+  when .ok(f)
+    defer fs.remove(tmp_dst)
+    defer f.close()
+    _ = f.truncate(1048576)
+    dev = block.from_file(f, 1048576)
+    cancel = CancelToken.new()
+    sink = job.new_recording_sink()
+
+    match raw.write_raw_stream(cancel, tmp_img, dev, 1048576, 512, sink)
+    when .ok(res)
+      test.assert_eq_i64(res.written_bytes.to_i64, src_len.to_i64, "raw written_bytes")
+      match raw.verify_raw_read_back(cancel, dev, res.written_bytes, res.sha256_hex, sink)
+      when .ok(_)
+        test.assert(true, "verify_raw_read_back passed")
+      when .err(e)
+        test.fail("verify_raw_read_back failed: #{e}")
+      end
+
+      # Corrupt 1 byte and verify read-back catches it.
+      corrupt = StaticArray[U8, 1].zero()
+      corrupt[0] = src_buf[100] ^ 0xFF
+      _ = dev.write_all_at(corrupt.as_slice, 100)
+      match raw.verify_raw_read_back(cancel, dev, res.written_bytes, res.sha256_hex, sink)
+      when .ok(_)
+        test.fail("verify should detect 1-byte corruption")
+      when .err(_)
+        test.assert(true, "verify rejected corrupted disk byte")
+      end
+    when .err(e)
+      test.fail("write_raw_stream failed: #{e}")
+    end
+
+    # Pre-cancelled token must abort immediately.
+    c2 = CancelToken.new()
+    c2.cancel()
+    match raw.write_raw_stream(c2, tmp_img, dev, 1048576, 512, sink)
+    when .ok(_)
+      test.fail("cancelled write_raw_stream should error")
+    when .err(_)
+      test.assert(true, "cancelled write_raw_stream aborted")
+    end
+  when .err(e)
+    test.fail("open_create dst failed: #{e}")
+  end
+end
+
+def test_build_grub_theme_assets_all_themes() -> Void
+  names = Array[String].new()
+  names.push("cinder")
+  names.push("omarchy")
+  names.push("nord")
+  names.push("catppuccin")
+  names.push("gruvbox")
+  names.push("classic")
+
+  i: Usize = 0
+  while i < names.len
+    th = gtheme.resolve_multiboot_theme(names[i])
+    match gtheme.build_grub_theme_assets(th, 30)
+    when .ok(assets)
+      test.assert_eq_i64(assets.files.len.to_i64, 19, "19 PNG assets (bg + 9 menu + 9 select)")
+      test.assert(str.contains(assets.theme_txt, "desktop-image: \"background.png\""), "theme.txt references background.png")
+      test.assert(str.contains(assets.theme_txt, "progress_bar"), "theme.txt includes timeout progress_bar")
+      test.assert_eq_i64(assets.files[0].data[0].to_i64, 0x89, "background.png valid PNG header")
+    when .err(e)
+      test.fail("build_grub_theme_assets #{names[i]} failed: #{e}")
+    end
+    i += 1
+  end
+end
+
+def test_write_multiboot_end_to_end() -> Void
+  iso1 = "#{fs.temp_dir()}/cinderboot_h_mb_ubuntu.iso"
+  iso2 = "#{fs.temp_dir()}/cinderboot_h_mb_omarchy.iso"
+  usb_img = "#{fs.temp_dir()}/cinderboot_h_mb_usb.img"
+
+  test.assert(build_synthetic_ubuntu_iso(iso1), "build synthetic Ubuntu ISO")
+  defer fs.remove(iso1)
+  test.assert(build_synthetic_omarchy_iso(iso2), "build synthetic Omarchy ISO")
+  defer fs.remove(iso2)
+
+  # 200 MiB virtual USB (64 MiB ESP + 1 MiB ISO1 + 1 MiB ISO2 + ~132 MiB shared FAT32 data partition).
+  disk_size: U64 = 209715200
+  match fs.open_create(usb_img)
+  when .ok(f)
+    defer fs.remove(usb_img)
+    defer f.close()
+    _ = f.truncate(disk_size.to_i64)
+    dev = block.from_file(f, disk_size.to_i64)
+
+    spec = JobSpec.new()
+    spec.mode = job.mode_multiboot()
+    spec.image_paths.push(iso1)
+    spec.image_paths.push(iso2)
+    spec.multiboot = MultibootOptions.new("omarchy", 20, true, "SHARED", false)
+
+    cancel = CancelToken.new()
+    sink = job.new_recording_sink()
+    match multiboot.write_multiboot(cancel, spec, dev, disk_size, 512, sink)
+    when .ok(_)
+      # Verify 4 GPT partitions: ESP, Ubuntu, Omarchy, Shared FAT32 Data.
+      match gpt.parse_gpt_partitions(dev, disk_size.to_i64, 512)
+      when .ok(parts)
+        test.assert_eq_i64(parts.len.to_i64, 4, "multiboot created 4 GPT partitions")
+        test.assert_eq_str(parts[0].name, "CINDERBOOT_ESP", "part 1 ESP name")
+        test.assert_eq_str(parts[3].name, "SHARED", "part 4 shared data partition name")
+
+        # Read ESP FAT32 files and verify bootloader, theme, font, grub.cfg, and vendor stubs.
+        esp_off = parts[0].first_lba.to_i64 * 512
+        esp_sz = (parts[0].last_lba - parts[0].first_lba + 1).to_i64 * 512
+        match fatread.open_fat_reader(dev.section(esp_off, esp_sz), esp_sz)
+        when .ok(fr)
+          defer fr.close()
+          match fr.read_all_files(2097152)
+          when .ok(files)
+            found_boot = false
+            found_font = false
+            found_theme = false
+            found_bg = false
+            found_grub = false
+            found_stub = false
+            grub_txt = ""
+            fi: Usize = 0
+            while fi < files.len
+              lp = str.to_lower(files[fi].path)
+              if lp == "efi/boot/bootx64.efi"
+                found_boot = true
+              elsif lp == "boot/grub/fonts/unicode.pf2"
+                found_font = true
+              elsif lp == "boot/grub/themes/cinderboot/theme.txt"
+                found_theme = true
+              elsif lp == "boot/grub/themes/cinderboot/background.png"
+                found_bg = true
+              elsif lp == "boot/grub/grub.cfg"
+                found_grub = true
+                grub_txt = files[fi].data.as_slice.to_string
+              elsif lp == "efi/ubuntu/grub.cfg"
+                found_stub = true
+              end
+              fi += 1
+            end
+            test.assert(found_boot, "ESP has EFI/BOOT/BOOTX64.EFI")
+            test.assert(found_font, "ESP has boot/grub/fonts/unicode.pf2")
+            test.assert(found_theme, "ESP has GRUB theme.txt")
+            test.assert(found_bg, "ESP has GRUB background.png")
+            test.assert(found_grub, "ESP has boot/grub/grub.cfg")
+            test.assert(found_stub, "ESP has vendor stub EFI/ubuntu/grub.cfg")
+            test.assert(str.contains(grub_txt, "set timeout=20"), "grub.cfg timeout=20")
+            test.assert(str.contains(grub_txt, "Menu theme: Omarchy"), "grub.cfg theme Omarchy")
+            test.assert(str.contains(grub_txt, "live-media=/dev/disk/by-partuuid/"), "grub.cfg pins Ubuntu PARTUUID")
+            test.assert(str.contains(grub_txt, "archisodevice=/dev/disk/by-partuuid/"), "grub.cfg pins Omarchy PARTUUID")
+            test.assert(str.contains(grub_txt, "Safe Graphics (nomodeset)"), "grub.cfg has Safe Graphics submenu")
+            test.assert(str.contains(grub_txt, "Copy to RAM"), "grub.cfg has Copy to RAM entry")
+            test.assert(str.contains(grub_txt, "Native UEFI Chainload"), "grub.cfg has Native UEFI Chainload submenu")
+          when .err(e)
+            test.fail("ESP read_all_files failed: #{e}")
+          end
+        when .err(e)
+          test.fail("ESP open_fat_reader failed: #{e}")
+        end
+
+        # Verify Partition 4 is a valid readable FAT32 filesystem.
+        d_off = parts[3].first_lba.to_i64 * 512
+        d_sz = (parts[3].last_lba - parts[3].first_lba + 1).to_i64 * 512
+        match fatread.open_fat_reader(dev.section(d_off, d_sz), d_sz)
+        when .ok(dfr)
+          defer dfr.close()
+          test.assert(true, "shared data partition is valid FAT32")
+        when .err(e)
+          test.fail("shared data partition FAT32 invalid: #{e}")
+        end
+      when .err(e)
+        test.fail("parse_gpt_partitions failed: #{e}")
+      end
+    when .err(e)
+      test.fail("write_multiboot failed: #{e}")
+    end
+  when .err(e)
+    test.fail("open_create usb_img failed: #{e}")
+  end
+
+  _ = elevate.is_elevated()
+end

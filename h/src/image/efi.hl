@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pure-H UEFI bootloader extractor for Linux ISOs (GPT ESP, MBR 0xEF, El Torito, ISO /EFI).
+
+import "std/result"
+import "std/binary" as binary
+import "std/str" as str
+import "src/io/block" as block
+import "src/fs/gpt" as gpt
+import "src/fs/fatread" as fatread
+import "src/image/imagefs" as imagefs
+import "src/image/iso9660" as iso9660
+
+class EfiFileEntry
+  path: String
+  data: Array[U8]
+
+  def initialize(@path: String, @data: Array[U8])
+  end
+end
+
+class EfiBundle
+  files: Array[EfiFileEntry]
+  has_grub: Bool
+  has_shim: Bool
+  source_label: String
+
+  def initialize()
+    @files = Array[EfiFileEntry].new()
+    @has_grub = false
+    @has_shim = false
+    @source_label = ""
+  end
+
+  def put_file(p: String, data: Array[U8]) -> Void
+    i: Usize = 0
+    while i < @files.len
+      if @files[i].path == p
+        @files[i].data = data
+        return
+      end
+      i += 1
+    end
+    @files.push(EfiFileEntry.new(p, data))
+  end
+end
+
+def try_add_fat_region(bundle: EfiBundle, dev: BlockDev, total_size: I64, off: I64, length: I64, src_label: String) -> Bool
+  if off < 0 or length < 512 or off + length > total_size
+    return false
+  end
+  max_efi_file: U32 = 16777216
+  sec = dev.section(off, length)
+  fr_res = fatread.open_fat_reader(sec, length)
+  match fr_res
+  when .ok(fr)
+    defer fr.close()
+    files_res = fr.read_all_files(max_efi_file)
+    match files_res
+    when .ok(files)
+      if files.len == 0
+        return false
+      end
+      added = false
+      i: Usize = 0
+      while i < files.len
+        fl = files[i]
+        lp = str.to_lower(fl.path)
+        if str.starts_with(lp, "efi/") or str.starts_with(lp, "boot/grub/") or str.starts_with(lp, "loader/")
+          bundle.put_file(fl.path, fl.data)
+          added = true
+        end
+        i += 1
+      end
+      if added and bundle.source_label.len == 0
+        bundle.source_label = src_label
+      end
+      return added
+    when .err(_)
+      return false
+    end
+  when .err(_)
+    return false
+  end
+  false
+end
+
+def extract_iso_efi_bundle(dev: BlockDev, total_size: I64, iso_fs: ImageFs?) -> EfiBundle
+  bundle = EfiBundle.new()
+  max_efi_file: U64 = 16777216
+
+  # 1. Check GPT EFI System Partition.
+  parts_res = gpt.parse_gpt_partitions(dev, total_size, 512)
+  match parts_res
+  when .ok(parts)
+    efi_guid = gpt.gpt_type_efi()
+    pi: Usize = 0
+    while pi < parts.len
+      p = parts[pi]
+      if gpt.guid_eq(p.type_guid, efi_guid) and p.last_lba >= p.first_lba
+        off = p.first_lba.to_i64 * 512
+        length = (p.last_lba - p.first_lba + 1).to_i64 * 512
+        if try_add_fat_region(bundle, dev, total_size, off, length, "GPT EFI System Partition")
+          break
+        end
+      end
+      pi += 1
+    end
+  when .err(_)
+  end
+
+  # 2. Check MBR 0xEF EFI partition.
+  if bundle.files.len == 0 and total_size >= 512
+    mbr = StaticArray[U8, 512].zero()
+    mr = dev.read_exact_at(mbr.as_slice, 0)
+    match mr
+    when .ok(_)
+      if mbr[510] == 0x55 and mbr[511] == 0xAA
+        p: Usize = 0
+        while p < 4
+          off = 446 + p * 16
+          if mbr[off + 4] == 0xEF
+            start_lba = binary.get_u32_le(mbr.as_slice, off + 8).to_i64
+            num_secs = binary.get_u32_le(mbr.as_slice, off + 12).to_i64
+            if start_lba > 0 and num_secs > 0
+              if try_add_fat_region(bundle, dev, total_size, start_lba * 512, num_secs * 512, "MBR 0xEF Partition")
+                break
+              end
+            end
+          end
+          p += 1
+        end
+      end
+    when .err(_)
+    end
+  end
+
+  # 3. Check El Torito EFI Boot Catalog entry.
+  if bundle.files.len == 0 and iso_fs != nil
+    if iso_fs.has_el_torito and iso_fs.el_torito_catalog_lba > 0
+      sec_sz = iso9660.iso_sector_bytes()
+      cat_off = iso_fs.el_torito_catalog_lba.to_i64 * sec_sz
+      if cat_off + sec_sz <= total_size
+        cat = Heap.alloc_slice[U8](2048)
+        defer Heap.free_slice(cat)
+        cr = dev.read_exact_at(cat, cat_off)
+        match cr
+        when .ok(_)
+          pos: Usize = 32
+          while pos + 64 <= cat.len
+            hdr_id = cat[pos]
+            plat_id = cat[pos + 1]
+            if (hdr_id == 0x90 or hdr_id == 0x91) and plat_id == 0xEF
+              entry = cat.slice(pos + 32, pos + 64)
+              if entry[0] == 0x88
+                sec_cnt = binary.get_u16_le(entry, 6).to_i64
+                load_rba = binary.get_u32_le(entry, 8).to_i64
+                if load_rba > 0
+                  img_off = load_rba * sec_sz
+                  img_len = sec_cnt * 512
+                  if sec_cnt <= 1 or img_off + img_len > total_size
+                    img_len = total_size - img_off
+                    if img_len > 67108864
+                      img_len = 67108864
+                    end
+                  end
+                  if try_add_fat_region(bundle, dev, total_size, img_off, img_len, "El Torito EFI Image")
+                    break
+                  end
+                end
+              end
+            end
+            pos += 32
+          end
+        when .err(_)
+        end
+      end
+    end
+  end
+
+  # 4. Fallback: check ISO9660 tree directly for /EFI/BOOT/* or *.efi.
+  if bundle.files.len == 0 and iso_fs != nil
+    ei: Usize = 0
+    while ei < iso_fs.entries.len
+      e = iso_fs.entries[ei]
+      if !e.is_dir and e.size > 0 and e.size <= max_efi_file
+        lp = str.to_lower(e.path)
+        if str.starts_with(lp, "efi/boot/") or str.ends_with(lp, ".efi")
+          rb = iso_fs.read_file_bytes(e.path, max_efi_file)
+          match rb
+          when .ok(data)
+            bundle.put_file(e.path, data)
+            if bundle.source_label.len == 0
+              bundle.source_label = "ISO9660 /EFI"
+            end
+          when .err(_)
+          end
+        end
+      end
+      ei += 1
+    end
+  end
+
+  fi: Usize = 0
+  while fi < bundle.files.len
+    lp = str.to_lower(bundle.files[fi].path)
+    if str.contains(lp, "grubx64.efi") or (str.contains(lp, "grub") and str.ends_with(lp, ".efi"))
+      bundle.has_grub = true
+    end
+    if str.contains(lp, "bootx64.efi") or str.contains(lp, "shimx64.efi")
+      bundle.has_shim = true
+    end
+    fi += 1
+  end
+
+  bundle
+end

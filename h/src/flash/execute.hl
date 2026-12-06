@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Top-level flash dispatcher validating target drive, selecting flash mode, and delegating execution.
+
+import "std/result"
+import "src/device/types" as dtype
+import "src/device/device" as device
+import "src/image/detect" as detect
+import "src/flash/job" as job
+import "src/flash/raw" as raw
+import "src/flash/iso_fat32" as iso_fat32
+import "src/flash/multiboot" as multiboot
+
+def execute(cancel: CancelToken, spec: JobSpec, sink: ProgressSink) -> Result[Bool, String]
+  images = spec.effective_images()
+  if images.len == 0
+    return Result[Bool, String].err("no boot image specified")
+  end
+
+  drv = device.find_by_path(spec.device_path, ListOptions.new(spec.include_fixed_usb))?
+  _ = dtype.validate_target(drv, spec.include_fixed_usb)?
+
+  if spec.mode == job.mode_multiboot() or images.len > 1
+    spec.image_paths = images
+    sink.emit(ProgressEvent.new(
+      "prepare",
+      0,
+      0,
+      0.0,
+      0.0,
+      "Unmounting and preparing #{drv.device_path} (#{drv.display_label()}) for #{images.len}-distro multiboot..."
+    ))
+    _ = device.prepare_for_write(drv)?
+    return multiboot.flash_multiboot_to_drive(cancel, spec, drv, sink)
+  end
+
+  spec.image_path = images[0]
+  info = detect.inspect(spec.image_path)?
+
+  effective_mode = spec.mode
+  if effective_mode.len == 0 or effective_mode == job.mode_auto()
+    if info.recommended_mode == "windows-fat32"
+      effective_mode = job.mode_windows_fat32()
+    elsif info.recommended_mode == "iso-fat32"
+      effective_mode = job.mode_iso_fat32()
+    else
+      effective_mode = job.mode_raw()
+    end
+  end
+
+  sink.emit(ProgressEvent.new(
+    "prepare",
+    0,
+    0,
+    0.0,
+    0.0,
+    "Unmounting and preparing #{drv.device_path} (#{drv.display_label()})..."
+  ))
+  _ = device.prepare_for_write(drv)?
+
+  if effective_mode == job.mode_raw()
+    return raw.flash_raw_to_drive(cancel, spec, info, drv, sink)
+  elsif effective_mode == job.mode_windows_fat32() or effective_mode == job.mode_iso_fat32()
+    return iso_fat32.flash_iso_fat32_to_drive(cancel, spec, info, drv, sink)
+  end
+  Result[Bool, String].err("unknown flash mode: '#{effective_mode}'")
+end

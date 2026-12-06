@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Microsoft Windows 10/11 Setup autounattend.xml generator.
+
+import "std/result"
+import "std/io"
+import "std/str" as str
+
+struct UnattendOptions
+  bypass_requirements: Bool
+  bypass_msa: Bool
+  disable_bitlocker: Bool
+  skip_privacy: Bool
+  local_username: String
+end
+
+def default_options() -> UnattendOptions
+  UnattendOptions.new(false, false, false, false, "")
+end
+
+def sanitize_local_username(s: String) -> String
+  trimmed = str.trim(s)
+  out = ByteBuf.new()
+  i: Usize = 0
+  while i < trimmed.len
+    b = trimmed[i]
+    is_upper = b >= 65 and b <= 90
+    is_lower = b >= 97 and b <= 122
+    is_digit = b >= 48 and b <= 57
+    is_ok = is_upper or is_lower or is_digit or b == 45 or b == 95 or b == 32
+    if is_ok
+      out.write_byte(b)
+      if out.len() >= 20
+        break
+      end
+    end
+    i += 1
+  end
+  str.trim(out.to_string())
+end
+
+def is_enabled(o: UnattendOptions) -> Bool
+  o.bypass_requirements or o.bypass_msa or o.disable_bitlocker or o.skip_privacy or sanitize_local_username(o.local_username).len > 0
+end
+
+# Matches Go encoding/xml.EscapeText character escapes byte-for-byte.
+def escape_xml(s: String) -> String
+  out = ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == 34
+      out.write_str("&#34;")
+    elsif b == 39
+      out.write_str("&#39;")
+    elsif b == 38
+      out.write_str("&amp;")
+    elsif b == 60
+      out.write_str("&lt;")
+    elsif b == 62
+      out.write_str("&gt;")
+    elsif b == 9
+      out.write_str("&#x9;")
+    elsif b == 10
+      out.write_str("&#xA;")
+    elsif b == 13
+      out.write_str("&#xD;")
+    else
+      out.write_byte(b)
+    end
+    i += 1
+  end
+  out.to_string()
+end
+
+def format_sync_cmd(order: I32, desc: String, cmd: String) -> String
+  out = ByteBuf.new()
+  out.write_str("        <RunSynchronousCommand wcm:action=\"add\">\n")
+  out.write_str("          <Order>#{order}</Order>\n")
+  out.write_str("          <Description>")
+  out.write_str(escape_xml(desc))
+  out.write_str("</Description>\n")
+  out.write_str("          <Path>")
+  out.write_str(escape_xml(cmd))
+  out.write_str("</Path>\n")
+  out.write_str("        </RunSynchronousCommand>")
+  out.to_string()
+end
+
+def generate(o: UnattendOptions) -> Result[String?, String]
+  if !is_enabled(o)
+    return Result[String?, String].ok(nil)
+  end
+
+  pe_cmds = Array[String].new()
+  if o.bypass_requirements
+    pe_cmds.push(format_sync_cmd(pe_cmds.len.to_i32 + 1, "Bypass TPM 2.0 Check", "reg add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassTPMCheck /t REG_DWORD /d 1 /f"))
+    pe_cmds.push(format_sync_cmd(pe_cmds.len.to_i32 + 1, "Bypass Secure Boot Check", "reg add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassSecureBootCheck /t REG_DWORD /d 1 /f"))
+    pe_cmds.push(format_sync_cmd(pe_cmds.len.to_i32 + 1, "Bypass RAM Check", "reg add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassRAMCheck /t REG_DWORD /d 1 /f"))
+    pe_cmds.push(format_sync_cmd(pe_cmds.len.to_i32 + 1, "Bypass Storage Check", "reg add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassStorageCheck /t REG_DWORD /d 1 /f"))
+  end
+
+  spec_cmds = Array[String].new()
+  if o.bypass_msa
+    spec_cmds.push(format_sync_cmd(spec_cmds.len.to_i32 + 1, "Allow Local Account (BypassNRO)", "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE\" /v BypassNRO /t REG_DWORD /d 1 /f"))
+  end
+  if o.disable_bitlocker
+    spec_cmds.push(format_sync_cmd(spec_cmds.len.to_i32 + 1, "Disable Automatic BitLocker Encryption", "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\BitLocker\" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f"))
+  end
+
+  b = ByteBuf.new()
+  b.write_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+  b.write_str("<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n")
+
+  if pe_cmds.len > 0
+    b.write_str("  <settings pass=\"windowsPE\">\n")
+    b.write_str("    <component name=\"Microsoft-Windows-Setup\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n")
+    b.write_str("      <RunSynchronous>\n")
+    i: Usize = 0
+    while i < pe_cmds.len
+      b.write_str(pe_cmds[i])
+      b.write_str("\n")
+      i += 1
+    end
+    b.write_str("      </RunSynchronous>\n")
+    b.write_str("    </component>\n")
+    b.write_str("  </settings>\n")
+  end
+
+  if spec_cmds.len > 0
+    b.write_str("  <settings pass=\"specialize\">\n")
+    b.write_str("    <component name=\"Microsoft-Windows-Deployment\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n")
+    b.write_str("      <RunSynchronous>\n")
+    i: Usize = 0
+    while i < spec_cmds.len
+      b.write_str(spec_cmds[i])
+      b.write_str("\n")
+      i += 1
+    end
+    b.write_str("      </RunSynchronous>\n")
+    b.write_str("    </component>\n")
+    b.write_str("  </settings>\n")
+  end
+
+  user = sanitize_local_username(o.local_username)
+  if o.skip_privacy or user.len > 0
+    b.write_str("  <settings pass=\"oobeSystem\">\n")
+    b.write_str("    <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n")
+    if o.skip_privacy
+      b.write_str("      <OOBE>\n")
+      b.write_str("        <HideEULAPage>true</HideEULAPage>\n")
+      b.write_str("        <HideLocalAccountScreen>false</HideLocalAccountScreen>\n")
+      b.write_str("        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\n")
+      b.write_str("        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\n")
+      b.write_str("        <ProtectYourPC>3</ProtectYourPC>\n")
+      b.write_str("      </OOBE>\n")
+    end
+    if user.len > 0
+      b.write_str("      <UserAccounts>\n")
+      b.write_str("        <LocalAccounts>\n")
+      b.write_str("          <LocalAccount wcm:action=\"add\">\n")
+      b.write_str("            <Name>")
+      b.write_str(escape_xml(user))
+      b.write_str("</Name>\n")
+      b.write_str("            <Group>Administrators</Group>\n")
+      b.write_str("            <Password>\n")
+      b.write_str("              <Value></Value>\n")
+      b.write_str("              <PlainText>true</PlainText>\n")
+      b.write_str("            </Password>\n")
+      b.write_str("          </LocalAccount>\n")
+      b.write_str("        </LocalAccounts>\n")
+      b.write_str("      </UserAccounts>\n")
+    end
+    b.write_str("    </component>\n")
+    b.write_str("  </settings>\n")
+  end
+
+  b.write_str("</unattend>\n")
+  Result[String?, String].ok(b.to_string())
+end

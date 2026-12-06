@@ -1,0 +1,409 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Streaming ZIP archive reader (Store and Deflate, ZIP32 and ZIP64).
+
+import "std/result"
+import "std/fs" as fs
+import "std/binary" as binary
+import "std/str" as str
+import "src/hash/crc32" as crc32
+import "src/compress/flate" as flate
+
+const zip_sig_local: U32 = 0x04034B50
+const zip_sig_cd: U32 = 0x02014B50
+const zip_sig_eocd: U32 = 0x06054B50
+const zip_sig_z64_loc: U32 = 0x07064B50
+const zip_sig_z64_eocd: U32 = 0x06064B50
+
+class ZipEntry
+  name: String
+  method: U16
+  crc32: U32
+  comp_size: U64
+  uncomp_size: U64
+  local_offset: U64
+  is_dir: Bool
+
+  def initialize(
+    @name: String,
+    @method: U16,
+    @crc32: U32,
+    @comp_size: U64,
+    @uncomp_size: U64,
+    @local_offset: U64,
+    @is_dir: Bool
+  )
+  end
+end
+
+class ZipEntryReader
+  file: File
+  method: U16
+  want_crc: U32
+  want_size: U64
+  crc: Crc32
+  read_total: U64
+  verified: Bool
+  closed: Bool
+
+  # Store mode state.
+  store_off: I64
+  store_rem: U64
+
+  # Deflate mode state.
+  fl: FlateReader?
+
+  def initialize(
+    @file: File,
+    @method: U16,
+    @want_crc: U32,
+    @want_size: U64,
+    @store_off: I64,
+    @store_rem: U64,
+    @fl: FlateReader?
+  )
+    @crc = Crc32.new()
+    @read_total = 0
+    @verified = false
+    @closed = false
+  end
+
+  def verify_eof() -> Result[Bool, String]
+    if @verified
+      return Result[Bool, String].ok(true)
+    end
+    @verified = true
+    if @read_total != @want_size
+      return Result[Bool, String].err("zip entry size mismatch: got #{@read_total}, want #{@want_size}")
+    end
+    got_crc = @crc.finish()
+    if got_crc != @want_crc
+      return Result[Bool, String].err("zip entry CRC32 mismatch")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @closed
+      return Result[Usize, String].err("ZipEntryReader is closed")
+    end
+    if out.len == 0
+      return Result[Usize, String].ok(0)
+    end
+
+    if @method == 0
+      if @store_rem == 0
+        _ = self.verify_eof()?
+        return Result[Usize, String].ok(0)
+      end
+      want = out.len
+      if @store_rem < want.to_u64
+        want = @store_rem.to_usize
+      end
+      n = @file.read_at(out.slice(0, want), @store_off)?
+      if n == 0
+        return Result[Usize, String].err("unexpected EOF in stored zip entry")
+      end
+      @store_off += n.to_i64
+      @store_rem -= n.to_u64
+      @crc.update(out.slice(0, n))
+      @read_total += n.to_u64
+      return Result[Usize, String].ok(n)
+    end
+
+    fr = @fl
+    if fr == nil
+      return Result[Usize, String].err("missing deflate reader for zip entry")
+    end
+    n = fr.read(out)?
+    if n == 0
+      _ = self.verify_eof()?
+      return Result[Usize, String].ok(0)
+    end
+    @crc.update(out.slice(0, n))
+    @read_total += n.to_u64
+    Result[Usize, String].ok(n)
+  end
+
+  def close() -> Void
+    if !@closed
+      fr = @fl
+      if fr != nil
+        fr.close()
+      end
+      @closed = true
+    end
+  end
+end
+
+class ZipArchive
+  file: File
+  entries: Array[ZipEntry]
+  closed: Bool
+
+  def initialize(@file: File, @entries: Array[ZipEntry])
+    @closed = false
+  end
+
+  def close() -> Void
+    if !@closed
+      @file.close()
+      @closed = true
+    end
+  end
+
+  def open_entry(entry: ZipEntry) -> Result[ZipEntryReader, String]
+    if entry.method != 0 and entry.method != 8
+      return Result[ZipEntryReader, String].err("unsupported zip compression method #{entry.method}")
+    end
+
+    lhdr = StaticArray[U8, 30].zero()
+    n = @file.read_at(lhdr.as_slice, entry.local_offset.to_i64)?
+    if n < 30
+      return Result[ZipEntryReader, String].err("truncated zip local file header")
+    end
+    sig = binary.get_u32_le(lhdr.as_slice, 0)
+    if sig != zip_sig_local
+      return Result[ZipEntryReader, String].err("invalid zip local file header signature")
+    end
+    name_len = binary.get_u16_le(lhdr.as_slice, 26).to_u64
+    extra_len = binary.get_u16_le(lhdr.as_slice, 28).to_u64
+    data_off = (entry.local_offset + 30 + name_len + extra_len).to_i64
+
+    if entry.method == 0
+      return Result[ZipEntryReader, String].ok(
+        ZipEntryReader.new(@file, 0, entry.crc32, entry.uncomp_size, data_off, entry.comp_size, nil)
+      )
+    end
+
+    fr = flate.from_file_range(@file, data_off, entry.comp_size.to_i64)
+    Result[ZipEntryReader, String].ok(
+      ZipEntryReader.new(@file, 8, entry.crc32, entry.uncomp_size, 0, 0, fr)
+    )
+  end
+
+  # Select the first .iso/.img/.raw entry, or else the largest non-directory entry.
+  def pick_image_entry() -> ZipEntry?
+    chosen: ZipEntry? = nil
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      if e.is_dir
+        i += 1
+        next
+      end
+      low = str.to_lower(e.name)
+      if str.ends_with(low, ".iso") or str.ends_with(low, ".img") or str.ends_with(low, ".raw")
+        return e
+      end
+      cur = chosen
+      if cur == nil or e.uncomp_size > cur.uncomp_size
+        chosen = e
+      end
+      i += 1
+    end
+    chosen
+  end
+end
+
+def parse_zip64_extra(
+  extra: Slice[U8],
+  need_uncomp: Bool,
+  need_comp: Bool,
+  need_off: Bool,
+  uncomp_in: U64,
+  comp_in: U64,
+  off_in: U64
+) -> StaticArray[U64, 3]
+  out = StaticArray[U64, 3].zero()
+  out[0] = uncomp_in
+  out[1] = comp_in
+  out[2] = off_in
+
+  pos: Usize = 0
+  while pos + 4 <= extra.len
+    hdr_id = binary.get_u16_le(extra, pos)
+    data_sz = binary.get_u16_le(extra, pos + 2).to_usize
+    pos += 4
+    if pos + data_sz > extra.len
+      break
+    end
+    if hdr_id == 0x0001
+      fp = pos
+      fend = pos + data_sz
+      if need_uncomp and fp + 8 <= fend
+        out[0] = binary.get_u64_le(extra, fp)
+        fp += 8
+      end
+      if need_comp and fp + 8 <= fend
+        out[1] = binary.get_u64_le(extra, fp)
+        fp += 8
+      end
+      if need_off and fp + 8 <= fend
+        out[2] = binary.get_u64_le(extra, fp)
+      end
+      break
+    end
+    pos += data_sz
+  end
+  out
+end
+
+def open_file(path: String) -> Result[ZipArchive, String]
+  file = fs.open_read(path)?
+  sz_res = file.size()
+  file_size: I64 = 0
+  match sz_res
+  when .ok(v)
+    file_size = v
+  when .err(e)
+    file.close()
+    return Result[ZipArchive, String].err(e)
+  end
+
+  if file_size < 22
+    file.close()
+    return Result[ZipArchive, String].err("file too small to be a zip archive")
+  end
+
+  # Scan backwards over up to 65557 bytes for the End of Central Directory record.
+  scan_len: I64 = 65557
+  if file_size < scan_len
+    scan_len = file_size
+  end
+  scan_off = file_size - scan_len
+  tail = Heap.alloc_slice[U8](scan_len.to_usize)
+  defer Heap.free_slice(tail)
+
+  got_res = file.read_at(tail, scan_off)
+  match got_res
+  when .ok(got)
+    if got < 22
+      file.close()
+      return Result[ZipArchive, String].err("failed to read zip tail")
+    end
+  when .err(e)
+    file.close()
+    return Result[ZipArchive, String].err(e)
+  end
+
+  eocd_idx: I64 = -1
+  k: I64 = scan_len - 22
+  while k >= 0
+    ku = k.to_usize
+    if binary.get_u32_le(tail, ku) == zip_sig_eocd
+      comment_len = binary.get_u16_le(tail, ku + 20).to_i64
+      if k + 22 + comment_len == scan_len
+        eocd_idx = k
+        break
+      end
+    end
+    k -= 1
+  end
+
+  if eocd_idx < 0
+    file.close()
+    return Result[ZipArchive, String].err("zip end-of-central-directory record not found")
+  end
+
+  eu = eocd_idx.to_usize
+  cd_entries: U64 = binary.get_u16_le(tail, eu + 10).to_u64
+  cd_size: U64 = binary.get_u32_le(tail, eu + 12).to_u64
+  cd_off: U64 = binary.get_u32_le(tail, eu + 16).to_u64
+
+  # Check for ZIP64 End of Central Directory locator 20 bytes before EOCD.
+  eocd_file_off = scan_off + eocd_idx
+  if eocd_file_off >= 20
+    loc = StaticArray[U8, 20].zero()
+    ln_res = file.read_at(loc.as_slice, eocd_file_off - 20)
+    match ln_res
+    when .ok(ln)
+      if ln == 20 and binary.get_u32_le(loc.as_slice, 0) == zip_sig_z64_loc
+        z64_off = binary.get_u64_le(loc.as_slice, 8).to_i64
+        z64 = StaticArray[U8, 56].zero()
+        z64_res = file.read_at(z64.as_slice, z64_off)
+        match z64_res
+        when .ok(zn)
+          if zn == 56 and binary.get_u32_le(z64.as_slice, 0) == zip_sig_z64_eocd
+            cd_entries = binary.get_u64_le(z64.as_slice, 32)
+            cd_size = binary.get_u64_le(z64.as_slice, 40)
+            cd_off = binary.get_u64_le(z64.as_slice, 48)
+          end
+        when .err(_)
+        end
+      end
+    when .err(_)
+    end
+  end
+
+  if cd_off.to_i64 + cd_size.to_i64 > file_size
+    file.close()
+    return Result[ZipArchive, String].err("zip central directory extends past EOF")
+  end
+
+  cd_buf = Heap.alloc_slice[U8](cd_size.to_usize)
+  defer Heap.free_slice(cd_buf)
+  cd_read = file.read_at(cd_buf, cd_off.to_i64)
+  match cd_read
+  when .ok(cn)
+    if cn < cd_size.to_usize
+      file.close()
+      return Result[ZipArchive, String].err("truncated zip central directory")
+    end
+  when .err(e)
+    file.close()
+    return Result[ZipArchive, String].err(e)
+  end
+
+  entries = Array[ZipEntry].new()
+  pos: Usize = 0
+  ei: U64 = 0
+  while ei < cd_entries and pos + 46 <= cd_buf.len
+    if binary.get_u32_le(cd_buf, pos) != zip_sig_cd
+      file.close()
+      return Result[ZipArchive, String].err("invalid zip central directory header")
+    end
+    method = binary.get_u16_le(cd_buf, pos + 10)
+    crc = binary.get_u32_le(cd_buf, pos + 16)
+    comp32 = binary.get_u32_le(cd_buf, pos + 20)
+    uncomp32 = binary.get_u32_le(cd_buf, pos + 24)
+    name_len = binary.get_u16_le(cd_buf, pos + 28).to_usize
+    extra_len = binary.get_u16_le(cd_buf, pos + 30).to_usize
+    comment_len = binary.get_u16_le(cd_buf, pos + 32).to_usize
+    loc_off32 = binary.get_u32_le(cd_buf, pos + 42)
+
+    if pos + 46 + name_len + extra_len + comment_len > cd_buf.len
+      file.close()
+      return Result[ZipArchive, String].err("truncated zip central directory entry")
+    end
+
+    name = cd_buf.slice(pos + 46, pos + 46 + name_len).to_string
+    extra = cd_buf.slice(pos + 46 + name_len, pos + 46 + name_len + extra_len)
+
+    comp_sz: U64 = comp32.to_u64
+    uncomp_sz: U64 = uncomp32.to_u64
+    loc_off: U64 = loc_off32.to_u64
+
+    if comp32 == 0xFFFFFFFF or uncomp32 == 0xFFFFFFFF or loc_off32 == 0xFFFFFFFF
+      z64_vals = parse_zip64_extra(
+        extra,
+        uncomp32 == 0xFFFFFFFF,
+        comp32 == 0xFFFFFFFF,
+        loc_off32 == 0xFFFFFFFF,
+        uncomp_sz,
+        comp_sz,
+        loc_off
+      )
+      uncomp_sz = z64_vals[0]
+      comp_sz = z64_vals[1]
+      loc_off = z64_vals[2]
+    end
+
+    is_dir = name.len > 0 and name[name.len - 1] == '/'
+    entries.push(ZipEntry.new(name, method, crc, comp_sz, uncomp_sz, loc_off, is_dir))
+
+    pos += 46 + name_len + extra_len + comment_len
+    ei += 1
+  end
+
+  Result[ZipArchive, String].ok(ZipArchive.new(file, entries))
+end
