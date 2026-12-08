@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # RFC 1950 Adler-32 checksum.
 
 const adler_mod: U32 = 65521

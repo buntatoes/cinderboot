@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unit and end-to-end virtual-disk tests for flash engine (raw, verify, cancel,
 # GRUB2 graphical themes, multiboot GPT/ESP/shared-data, and JSON IPC codecs).
 

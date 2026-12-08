@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Pure-H UEFI bootloader extractor for Linux ISOs (GPT ESP, MBR 0xEF, El Torito, ISO /EFI).
 
 import "std/result"

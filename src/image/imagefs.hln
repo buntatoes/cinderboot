@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Shared read-only filesystem tree model for ISO9660, UDF 1.02, and in-memory test images.
 
 import "std/result"

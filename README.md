@@ -3,14 +3,14 @@
 
   # Cinderboot
 
-  Cross-platform bootable USB creator for **Linux and Windows** — rewritten from scratch in **[H](https://github.com/buntatoes/h-lang)** (**GPL-3.0**).
+  Cross-platform bootable USB creator for **Linux and Windows** — rewritten from scratch in **[H](https://github.com/buntatoes/h-lang)** (**OSL-2.1**).
 
   <p>
     <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/github/v/release/buntatoes/cinderboot?color=orange&label=release" alt="Release" /></a>
     <a href="https://github.com/buntatoes/cinderboot/releases/latest"><img src="https://img.shields.io/github/downloads/buntatoes/cinderboot/total?color=brightgreen&label=downloads" alt="Downloads" /></a>
     <img src="https://img.shields.io/badge/language-H-brightgreen" alt="Written in H" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue" alt="Platform" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-OSL--2.1-blue" alt="OSL-2.1" /></a>
   </p>
 </div>
 
@@ -66,5 +66,5 @@ make build-windows
 
 ## License
 
-Source code is licensed under **GNU GPL-3.0** ([LICENSE](LICENSE)) — by **Buntato**.
+Source code is licensed under **Open Software License v. 2.1 (OSL-2.1)** ([LICENSE](LICENSE)) — by **Buntato**.
 The **Cinderboot** name, logo, icons, and branding remain All Rights Reserved.

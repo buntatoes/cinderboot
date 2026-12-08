@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: OSL-2.1 */
 /* Windows raw disk, IOCTL, UAC elevation, and file dialog wrappers for Cinderboot. */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN

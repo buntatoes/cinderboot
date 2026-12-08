@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Cross-platform (Linux sysfs/ioctl and Windows Win32 IOCTL) removable USB drive manager.
 
 import "std/result"

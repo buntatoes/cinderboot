@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Pure-H read-only OSTA UDF 1.02 (ECMA-167) parser for Windows 10/11 ISOs.
 
 import "std/result"

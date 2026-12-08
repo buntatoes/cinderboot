@@ -2,6 +2,11 @@
 
 All notable changes to Cinderboot are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Changed project license from GPL-3.0-only to OSL-2.1 ([LICENSE](LICENSE)).
+
 ## v0.1.1
 
 ### Fixed

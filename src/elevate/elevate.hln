@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Cross-platform privilege elevation (Linux pkexec/sudo and Windows UAC ShellExecuteExW runas)
 # with structured JSON-line progress streaming and graceful cancel propagation.
 

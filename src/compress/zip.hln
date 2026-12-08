@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Streaming ZIP archive reader (Store and Deflate, ZIP32 and ZIP64).
 
 import "std/result"

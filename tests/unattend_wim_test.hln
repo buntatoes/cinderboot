@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unit tests for Windows autounattend.xml generator and WIM splitter.
 
 import "std/test" as test

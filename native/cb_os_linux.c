@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: OSL-2.1 */
 /* Linux block device, mount, and privilege syscall wrappers for Cinderboot. */
 #ifdef __linux__
 #define _GNU_SOURCE

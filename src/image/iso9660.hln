@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Pure-H read-only ISO9660, Rock Ridge (SUSP/RRIP), Joliet, and El Torito parser.
 
 import "std/result"

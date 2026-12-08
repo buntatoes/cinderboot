@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # RFC 1951 streaming DEFLATE inflate (stored, fixed Huffman, dynamic Huffman)
 # and fixed-Huffman LZ77 DEFLATE encoder.
 

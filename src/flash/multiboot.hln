@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Pure-H multi-partition UEFI GRUB2 multiboot USB creator (64 MiB FAT32 ESP,
 # per-distro 1 MiB-aligned GPT partitions, procedural graphical theme, and optional shared FAT32 data partition).
 

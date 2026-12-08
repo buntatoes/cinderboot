@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Flash job specifications, JSON IPC codecs, cancellation token, and progress sink.
 
 import "std/result"

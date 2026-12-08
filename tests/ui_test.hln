@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unit and loopback HTTP/SSE integration tests for Cinderboot desktop UI server.
 
 import "std/test" as test

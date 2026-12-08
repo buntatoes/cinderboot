@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Direct raw and transparently decompressed disk image flashing, recovery retries,
 # SHA-256 read-back verification, and post-flash hybrid GPT backup relocation.
 

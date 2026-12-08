@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 VERSION ?= 0.1.1
 
 HLC ?= $(shell command -v hlc 2>/dev/null || echo ../h-lang/build/bin/hlc)

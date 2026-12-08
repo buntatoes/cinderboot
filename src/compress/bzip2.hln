@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Streaming bzip2 decoder (supports block sizes 100k-900k and concatenated streams).
 
 import "std/result"

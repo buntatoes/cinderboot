@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Linux distro family detection, boot config parsing (GRUB, systemd-boot, Limine, ISOLINUX),
 # and PARTUUID-pinned kernel command-line builders for multiboot USBs.
 

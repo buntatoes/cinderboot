@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Microsoft Windows 10/11 Setup autounattend.xml generator.
 
 import "std/result"

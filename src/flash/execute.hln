@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Top-level flash dispatcher validating target drive, selecting flash mode, and delegating execution.
 
 import "std/result"

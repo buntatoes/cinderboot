@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Pure-H GPT + FAT32 ISO extraction with automatic lossless >4 GiB WIM splitting
 # and optional Windows 10/11 autounattend.xml injection.
 

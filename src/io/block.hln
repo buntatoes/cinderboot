@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unified random-access block, windowed section, and multi-extent I/O
 # backed by File, Slice[U8], or a parent BlockDev extent table.
 

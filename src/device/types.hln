@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Storage drive types, safety target validation, and binary size formatting.
 
 import "std/result"

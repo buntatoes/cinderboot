@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unit tests for hash (crc32, adler32, sha1, sha256), compression (flate, gzip, bzip2, zip), and PNG.
 
 import "std/test" as test

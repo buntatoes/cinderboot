@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: OSL-2.1
 # Unit tests for ISO9660, UDF 1.02, RawStream, Linux distro/boot-config detection, and image inspection.
 
 import "std/test" as test

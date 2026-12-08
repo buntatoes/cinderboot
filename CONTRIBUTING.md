@@ -4,8 +4,8 @@ Thank you for your interest in contributing to **Cinderboot**! Please read this 
 
 ## Contributor Notice & Licensing
 
-- **Code License (GNU GPL-3.0)**: By submitting a pull request, patch, or other contribution to this repository, you agree that your contribution is original work that you have the right to submit and that it will be licensed under the **GNU General Public License v3.0 ([LICENSE](LICENSE))**.
-- **SPDX Header**: Every new H source file must include `# SPDX-License-Identifier: GPL-3.0-only` on its first line, and every C shim file must include `/* SPDX-License-Identifier: GPL-3.0-only */`.
+- **Code License (OSL-2.1)**: By submitting a pull request, patch, or other contribution to this repository, you agree that your contribution is original work that you have the right to submit and that it will be licensed under the **Open Software License v. 2.1 ([LICENSE](LICENSE))**.
+- **SPDX Header**: Every new H source file must include `# SPDX-License-Identifier: OSL-2.1` on its first line, and every C shim file must include `/* SPDX-License-Identifier: OSL-2.1 */`.
 - **Branding & Trademarks**: The **Cinderboot** name, flame-USB logo, icons, and visual identity remain **All Rights Reserved** by **Buntato**. Forks or derivative distributions must use a distinct name and icon.
 
 ## Core Project Rules
@@ -36,7 +36,7 @@ make build-windows
 - [ ] `make check` and `make test` pass with zero warnings or failures.
 - [ ] `make build-linux` and `make build-windows` (or `make build-windows-obj`) succeed cleanly.
 - [ ] Zero third-party dependencies added.
-- [ ] New `.hln` files include `# SPDX-License-Identifier: GPL-3.0-only` (and `.c` shims `/* SPDX-License-Identifier: GPL-3.0-only */`).
+- [ ] New `.hln` files include `# SPDX-License-Identifier: OSL-2.1` (and `.c` shims `/* SPDX-License-Identifier: OSL-2.1 */`).
 - [ ] Diff contains no personal paths, local usernames, or sensitive data.
 
 ## Security Issues
