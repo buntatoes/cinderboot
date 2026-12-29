@@ -1,0 +1,1007 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H LZ4 block and frame codec (xxh32, raw LZ4 blocks, and LZ4 frame format).
+
+import "std/result" as result
+import codec
+
+const lz4_frame_magic: U32 = 0x184D2204
+const lz4_skip_magic_mask: U32 = 0xFFFFFFF0
+const lz4_skip_magic_base: U32 = 0x184D2A50
+
+const lz4_prime1: U32 = 0x9E3779B1
+const lz4_prime2: U32 = 0x85EBCA77
+const lz4_prime3: U32 = 0xC2B2AE3D
+const lz4_prime4: U32 = 0x27D4EB2F
+const lz4_prime5: U32 = 0x165667B1
+
+const lz4_mf_limit: Usize = 12
+const lz4_min_match: Usize = 4
+const lz4_last_literals: Usize = 5
+const lz4_max_dist: Usize = 65535
+const lz4_hash_bits: U32 = 14
+const lz4_hash_size: Usize = 16384
+const lz4_hash_mask: Usize = 16383
+const lz4_null_pos: U32 = 0xFFFFFFFF
+
+extern "C" def lz4_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def lz4_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[nogc]
+def lz4_get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  (p[off].to_u16 | (p[off + 1].to_u16 << 8))
+end
+
+@[nogc]
+def lz4_put_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def lz4_get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def lz4_put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def lz4_get_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = lz4_get_u32_le(p, off).to_u64
+  hi = lz4_get_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def lz4_put_u64_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  lz4_put_u32_le(p, off, (v & 0xFFFFFFFF).to_u32)
+  lz4_put_u32_le(p, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def xxh32_round(acc: U32, lane: U32) -> U32
+  (acc + lane * lz4_prime2).rotl(13) * lz4_prime1
+end
+
+@[nogc]
+def xxh32_ptr(p: Ptr[U8], len: Usize, seed: U32 = 0) -> U32
+  h32: U32 = 0
+  idx: Usize = 0
+  if len >= 16
+    v1 = seed + lz4_prime1 + lz4_prime2
+    v2 = seed + lz4_prime2
+    v3 = seed
+    v4 = seed - lz4_prime1
+    limit = len - 16
+    while idx <= limit
+      v1 = xxh32_round(v1, lz4_get_u32_le(p, idx))
+      v2 = xxh32_round(v2, lz4_get_u32_le(p, idx + 4))
+      v3 = xxh32_round(v3, lz4_get_u32_le(p, idx + 8))
+      v4 = xxh32_round(v4, lz4_get_u32_le(p, idx + 12))
+      idx += 16
+    end
+    h32 = v1.rotl(1) + v2.rotl(7) + v3.rotl(12) + v4.rotl(18)
+  else
+    h32 = seed + lz4_prime5
+  end
+
+  h32 = h32 + len.to_u32
+
+  while idx + 4 <= len
+    h32 = h32 + lz4_get_u32_le(p, idx) * lz4_prime3
+    h32 = h32.rotl(17) * lz4_prime4
+    idx += 4
+  end
+
+  while idx < len
+    h32 = h32 + p[idx].to_u32 * lz4_prime5
+    h32 = h32.rotl(11) * lz4_prime1
+    idx += 1
+  end
+
+  h32 = h32 ^ (h32 >> 15)
+  h32 = h32 * lz4_prime2
+  h32 = h32 ^ (h32 >> 13)
+  h32 = h32 * lz4_prime3
+  h32 = h32 ^ (h32 >> 16)
+  h32
+end
+
+@[nogc]
+def xxh32(data: Slice[U8], seed: U32 = 0) -> U32
+  xxh32_ptr(data.ptr, data.len, seed)
+end
+
+@[nogc]
+def lz4_hash4(v: U32) -> Usize
+  ((v * 2654435761.to_u32) >> (32 - lz4_hash_bits)).to_usize & lz4_hash_mask
+end
+
+@[nogc]
+def lz4_match_len(src: Ptr[U8], p1: Usize, p2: Usize, max_l: Usize) -> Usize
+  m: Usize = 0
+  while m + 4 <= max_l
+    if lz4_get_u32_le(src, p1 + m) != lz4_get_u32_le(src, p2 + m)
+      break
+    end
+    m += 4
+  end
+  while m < max_l and src[p1 + m] == src[p2 + m]
+    m += 1
+  end
+  m
+end
+
+@[nogc]
+def lz4_write_len_ext(dst: Ptr[U8], op: Usize, dst_cap: Usize, extra: Usize) -> I64
+  v = extra
+  p = op
+  while v >= 255
+    if p >= dst_cap
+      return -1
+    end
+    dst[p] = 255
+    p += 1
+    v -= 255
+  end
+  if p >= dst_cap
+    return -1
+  end
+  dst[p] = v.to_u8
+  (p + 1).to_i64
+end
+
+@[nogc]
+def lz4_emit_sequence(
+    src: Ptr[U8],
+    anchor: Usize,
+    lit_len: Usize,
+    offset: Usize,
+    match_len: Usize,
+    dst: Ptr[U8],
+    op_ptr: Ptr[Usize],
+    dst_cap: Usize
+  ) -> Bool
+  op = op_ptr.*
+  if op >= dst_cap
+    return false
+  end
+  ml_adj = match_len - lz4_min_match
+  lit_nib: U32 = 15
+  if lit_len < 15
+    lit_nib = lit_len.to_u32
+  end
+  ml_nib: U32 = 15
+  if ml_adj < 15
+    ml_nib = ml_adj.to_u32
+  end
+  dst[op] = ((lit_nib << 4) | ml_nib).to_u8
+  op += 1
+
+  if lit_len >= 15
+    nx = lz4_write_len_ext(dst, op, dst_cap, lit_len - 15)
+    if nx < 0
+      return false
+    end
+    op = nx.to_usize
+  end
+
+  if op + lit_len + 2 > dst_cap
+    return false
+  end
+  if lit_len > 0
+    _ = lz4_memcpy(dst.offset(op.to_isize), src.offset(anchor.to_isize), lit_len)
+    op += lit_len
+  end
+
+  lz4_put_u16_le(dst, op, offset.to_u16)
+  op += 2
+
+  if ml_adj >= 15
+    nx2 = lz4_write_len_ext(dst, op, dst_cap, ml_adj - 15)
+    if nx2 < 0
+      return false
+    end
+    op = nx2.to_usize
+  end
+
+  op_ptr.* = op
+  true
+end
+
+@[nogc]
+def lz4_emit_last_literals(
+    src: Ptr[U8],
+    anchor: Usize,
+    lit_len: Usize,
+    dst: Ptr[U8],
+    op_ptr: Ptr[Usize],
+    dst_cap: Usize
+  ) -> Bool
+  op = op_ptr.*
+  if op >= dst_cap
+    return false
+  end
+  lit_nib: U32 = 15
+  if lit_len < 15
+    lit_nib = lit_len.to_u32
+  end
+  dst[op] = (lit_nib << 4).to_u8
+  op += 1
+
+  if lit_len >= 15
+    nx = lz4_write_len_ext(dst, op, dst_cap, lit_len - 15)
+    if nx < 0
+      return false
+    end
+    op = nx.to_usize
+  end
+
+  if op + lit_len > dst_cap
+    return false
+  end
+  if lit_len > 0
+    _ = lz4_memcpy(dst.offset(op.to_isize), src.offset(anchor.to_isize), lit_len)
+    op += lit_len
+  end
+  op_ptr.* = op
+  true
+end
+
+# Compress a raw LZ4 block into dst[0..dst_cap).
+# Returns compressed byte count, or -1 if dst_cap is insufficient.
+@[nogc]
+def compress_block(
+    src: Ptr[U8],
+    src_len: Usize,
+    dst: Ptr[U8],
+    dst_cap: Usize,
+    level: I32 = 1
+  ) -> I64
+  if src_len == 0
+    if dst_cap < 1
+      return -1
+    end
+    dst[0] = 0
+    return 1
+  end
+
+  op: Usize = 0
+  if src_len < lz4_mf_limit + 1
+    if !lz4_emit_last_literals(src, 0, src_len, dst, &op, dst_cap)
+      return -1
+    end
+    return op.to_i64
+  end
+
+  head_sl = Heap.alloc_slice[U32](lz4_hash_size)
+  defer Heap.free_slice(head_sl)
+  head = head_sl.ptr
+  _ = lz4_memset(head.as_ptr[U8](), -1, lz4_hash_size * 4)
+
+  use_hc = (level >= 4)
+  prev_alloc: Usize = 1
+  if use_hc
+    prev_alloc = src_len
+  end
+  prev_sl = Heap.alloc_slice[U32](prev_alloc)
+  defer Heap.free_slice(prev_sl)
+  prev = prev_sl.ptr
+
+  chain_max: Usize = 16
+  if level >= 9
+    chain_max = 96
+  elsif level >= 7
+    chain_max = 48
+  end
+
+  mf_end = src_len - lz4_mf_limit
+  match_end = src_len - lz4_last_literals
+  anchor: Usize = 0
+  ip: Usize = 0
+
+  if use_hc
+    while ip <= mf_end
+      h = lz4_hash4(lz4_get_u32_le(src, ip))
+      cand = head[h]
+      prev[ip] = cand
+      head[h] = ip.to_u32
+
+      best_ml: Usize = 0
+      best_off: Usize = 0
+      steps: Usize = 0
+      cur_c = cand
+      max_l = match_end - ip
+      while cur_c != lz4_null_pos and steps < chain_max
+        cpos = cur_c.to_usize
+        if cpos >= ip or (ip - cpos) > lz4_max_dist
+          break
+        end
+        if lz4_get_u32_le(src, cpos) == lz4_get_u32_le(src, ip)
+          if best_ml < 4 or src[cpos + best_ml] == src[ip + best_ml]
+            ml = lz4_match_len(src, cpos, ip, max_l)
+            if ml >= lz4_min_match and ml > best_ml
+              best_ml = ml
+              best_off = ip - cpos
+              if ml >= 256
+                break
+              end
+            end
+          end
+        end
+        cur_c = prev[cpos]
+        steps += 1
+      end
+
+      if best_ml >= lz4_min_match
+        # Lazy lookahead at ip + 1
+        if ip + 1 <= mf_end and best_ml < 128
+          h1 = lz4_hash4(lz4_get_u32_le(src, ip + 1))
+          c1 = head[h1]
+          steps1: Usize = 0
+          next_best: Usize = 0
+          max_l1 = match_end - (ip + 1)
+          while c1 != lz4_null_pos and steps1 < chain_max
+            cpos1 = c1.to_usize
+            if cpos1 >= ip + 1 or (ip + 1 - cpos1) > lz4_max_dist
+              break
+            end
+            if lz4_get_u32_le(src, cpos1) == lz4_get_u32_le(src, ip + 1)
+              ml1 = lz4_match_len(src, cpos1, ip + 1, max_l1)
+              if ml1 > next_best
+                next_best = ml1
+                if ml1 >= best_ml + 2
+                  break
+                end
+              end
+            end
+            c1 = prev[cpos1]
+            steps1 += 1
+          end
+          if next_best >= best_ml + 2
+            ip += 1
+            next
+          end
+        end
+
+        if !lz4_emit_sequence(src, anchor, ip - anchor, best_off, best_ml, dst, &op, dst_cap)
+          return -1
+        end
+        end_p = ip + best_ml
+        ins = ip + 1
+        while ins < end_p and ins <= mf_end
+          hi = lz4_hash4(lz4_get_u32_le(src, ins))
+          prev[ins] = head[hi]
+          head[hi] = ins.to_u32
+          ins += 1
+        end
+        ip = end_p
+        anchor = ip
+      else
+        ip += 1
+      end
+    end
+  else
+    miss_cnt: Usize = 0
+    while ip <= mf_end
+      v = lz4_get_u32_le(src, ip)
+      h = lz4_hash4(v)
+      cand = head[h]
+      head[h] = ip.to_u32
+
+      if cand != lz4_null_pos
+        cpos = cand.to_usize
+        if cpos < ip and (ip - cpos) <= lz4_max_dist and lz4_get_u32_le(src, cpos) == v
+          ml = lz4_match_len(src, cpos, ip, match_end - ip)
+          if ml >= lz4_min_match
+            if !lz4_emit_sequence(src, anchor, ip - anchor, ip - cpos, ml, dst, &op, dst_cap)
+              return -1
+            end
+            miss_cnt = 0
+            ip += ml
+            anchor = ip
+            if ip <= mf_end
+              # Insert position just before ip to improve nearby match recall
+              if ip >= 2
+                head[lz4_hash4(lz4_get_u32_le(src, ip - 2))] = (ip - 2).to_u32
+              end
+            end
+            next
+          end
+        end
+      end
+
+      miss_cnt += 1
+      step = 1 + (miss_cnt >> 6)
+      if step > 8
+        step = 8
+      end
+      ip += step
+    end
+  end
+
+  rem = src_len - anchor
+  if !lz4_emit_last_literals(src, anchor, rem, dst, &op, dst_cap)
+    return -1
+  end
+  op.to_i64
+end
+
+# Decompress a raw LZ4 block into dst[dst_off .. dst_off + max_out), allowing
+# match offsets back to prefix_start (equal to dst_off for independent blocks).
+# Returns decoded byte count for this block, or -1 on error / bounds violation.
+@[nogc]
+def decompress_block_with_prefix(
+    src: Ptr[U8],
+    src_len: Usize,
+    dst: Ptr[U8],
+    dst_off: Usize,
+    max_out: Usize,
+    prefix_start: Usize
+  ) -> I64
+  if src_len == 0
+    return 0
+  end
+
+  ip: Usize = 0
+  op: Usize = 0
+
+  while ip < src_len
+    token = src[ip].to_u32
+    ip += 1
+
+    lit_len = (token >> 4).to_usize
+    if lit_len == 15
+      while true
+        if ip >= src_len
+          return -1
+        end
+        b = src[ip].to_usize
+        ip += 1
+        if lit_len > max_out - op
+          return -1
+        end
+        lit_len += b
+        if b < 255
+          break
+        end
+      end
+    end
+
+    if lit_len > max_out - op or lit_len > src_len - ip
+      return -1
+    end
+    if lit_len > 0
+      _ = lz4_memcpy(dst.offset((dst_off + op).to_isize), src.offset(ip.to_isize), lit_len)
+      ip += lit_len
+      op += lit_len
+    end
+
+    # The final sequence ends immediately after its literals.
+    if ip == src_len
+      break
+    end
+
+    if ip + 2 > src_len
+      return -1
+    end
+    off = lz4_get_u16_le(src, ip).to_usize
+    ip += 2
+
+    avail_hist = dst_off + op - prefix_start
+    if off == 0 or off > avail_hist
+      return -1
+    end
+
+    ml = (token & 0x0F).to_usize + lz4_min_match
+    if (token & 0x0F) == 15
+      while true
+        if ip >= src_len
+          return -1
+        end
+        b = src[ip].to_usize
+        ip += 1
+        if ml > max_out - op
+          return -1
+        end
+        ml += b
+        if b < 255
+          break
+        end
+      end
+    end
+
+    if ml > max_out - op
+      return -1
+    end
+
+    abs_op = dst_off + op
+    mpos = abs_op - off
+    if off >= ml
+      _ = lz4_memcpy(dst.offset(abs_op.to_isize), dst.offset(mpos.to_isize), ml)
+    else
+      k: Usize = 0
+      while k < ml
+        dst[abs_op + k] = dst[mpos + k]
+        k += 1
+      end
+    end
+    op += ml
+  end
+
+  op.to_i64
+end
+
+@[nogc]
+def decompress_block(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], max_out: Usize) -> I64
+  decompress_block_with_prefix(src, src_len, dst, 0, max_out, 0)
+end
+
+def compress_block_slice(src: Slice[U8], dst: Slice[U8], level: I32 = 1) -> Result[Usize, String]
+  rc = compress_block(src.ptr, src.len, dst.ptr, dst.len, level)
+  if rc < 0
+    return Result[Usize, String].err("lz4 block compression failed or output buffer too small")
+  end
+  Result[Usize, String].ok(rc.to_usize)
+end
+
+def decompress_block_slice(src: Slice[U8], max_out: Usize) -> Result[DecodedBuffer, String]
+  if max_out == 0
+    rc0 = decompress_block(src.ptr, src.len, "".slice(0, 0).ptr, 0)
+    if rc0 < 0
+      return Result[DecodedBuffer, String].err("invalid lz4 block")
+    end
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new("".slice(0, 0), 0, false))
+  end
+  out_sl = Heap.alloc_slice[U8](max_out)
+  rc = decompress_block(src.ptr, src.len, out_sl.ptr, max_out)
+  if rc < 0
+    Heap.free_slice(out_sl)
+    return Result[DecodedBuffer, String].err("invalid or truncated lz4 block")
+  end
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, rc.to_usize, true))
+end
+
+struct Lz4Meta
+  version: U8
+  block_indep: Bool
+  block_checksum: Bool
+  content_checksum: Bool
+  has_content_size: Bool
+  has_dict_id: Bool
+  block_max_size: Usize
+  content_size: U64
+  dict_id: U32
+  header_len: Usize
+  frame_count: Usize
+end
+
+@[nogc]
+def lz4_block_max_from_id(id: U8) -> Usize
+  if id == 4
+    return 65536
+  elsif id == 5
+    return 262144
+  elsif id == 6
+    return 1048576
+  elsif id == 7
+    return 4194304
+  end
+  0
+end
+
+def parse_lz4_header_at(src: Slice[U8], start_off: Usize) -> Result[Lz4Meta, String]
+  ip = start_off
+  if ip + 4 > src.len
+    return Result[Lz4Meta, String].err("truncated lz4 magic")
+  end
+  magic = lz4_get_u32_le(src.ptr, ip)
+  if magic != lz4_frame_magic
+    return Result[Lz4Meta, String].err("invalid lz4 frame magic")
+  end
+  ip += 4
+
+  desc_start = ip
+  if ip + 3 > src.len
+    return Result[Lz4Meta, String].err("truncated lz4 frame descriptor")
+  end
+  flg = src[ip]
+  bd = src[ip + 1]
+  ip += 2
+
+  ver = (flg >> 6) & 3
+  if ver != 1
+    return Result[Lz4Meta, String].err("unsupported lz4 frame version #{ver}")
+  end
+  if (flg & 0x02) != 0
+    return Result[Lz4Meta, String].err("invalid lz4 FLG reserved bit")
+  end
+  if (bd & 0x8F) != 0
+    return Result[Lz4Meta, String].err("invalid lz4 BD reserved bits")
+  end
+
+  bmax = lz4_block_max_from_id((bd >> 4) & 7)
+  if bmax == 0
+    return Result[Lz4Meta, String].err("invalid lz4 block max size id")
+  end
+
+  b_indep = ((flg >> 5) & 1) != 0
+  b_cksum = ((flg >> 4) & 1) != 0
+  has_csz = ((flg >> 3) & 1) != 0
+  c_cksum = ((flg >> 2) & 1) != 0
+  has_did = (flg & 1) != 0
+
+  csz: U64 = 0
+  if has_csz
+    if ip + 8 > src.len
+      return Result[Lz4Meta, String].err("truncated lz4 content size")
+    end
+    csz = lz4_get_u64_le(src.ptr, ip)
+    ip += 8
+  end
+
+  did: U32 = 0
+  if has_did
+    if ip + 4 > src.len
+      return Result[Lz4Meta, String].err("truncated lz4 dict id")
+    end
+    did = lz4_get_u32_le(src.ptr, ip)
+    ip += 4
+  end
+
+  if ip >= src.len
+    return Result[Lz4Meta, String].err("truncated lz4 header checksum")
+  end
+  hc = src[ip]
+  expected_hc = ((xxh32_ptr(src.ptr.offset(desc_start.to_isize), ip - desc_start, 0) >> 8) & 0xFF).to_u8
+  if hc != expected_hc
+    return Result[Lz4Meta, String].err("lz4 header checksum mismatch")
+  end
+  ip += 1
+
+  Result[Lz4Meta, String].ok(
+    Lz4Meta.new(ver, b_indep, b_cksum, c_cksum, has_csz, has_did, bmax, csz, did, ip - start_off, 1)
+  )
+end
+
+def parse_header(src: Slice[U8]) -> Result[Lz4Meta, String]
+  ip: Usize = 0
+  while ip + 4 <= src.len
+    magic = lz4_get_u32_le(src.ptr, ip)
+    if (magic & lz4_skip_magic_mask) == lz4_skip_magic_base
+      if ip + 8 > src.len
+        return Result[Lz4Meta, String].err("truncated lz4 skippable frame")
+      end
+      ssz = lz4_get_u32_le(src.ptr, ip + 4).to_usize
+      ip += 8
+      if ssz > src.len - ip
+        return Result[Lz4Meta, String].err("truncated lz4 skippable frame payload")
+      end
+      ip += ssz
+      next
+    end
+    return parse_lz4_header_at(src, ip)
+  end
+  Result[Lz4Meta, String].err("no lz4 frame header found")
+end
+
+def compress_frame(
+    src: Slice[U8],
+    level: I32 = 1,
+    checksum: Bool = true,
+    block_checksum: Bool = false,
+    content_size: Bool = true
+  ) -> Result[DecodedBuffer, String]
+  bd_id: U8 = 7
+  bmax: Usize = 4194304
+  if src.len <= 65536
+    bd_id = 4
+    bmax = 65536
+  elsif src.len <= 262144
+    bd_id = 5
+    bmax = 262144
+  elsif src.len <= 1048576
+    bd_id = 6
+    bmax = 1048576
+  end
+
+  num_blocks: Usize = 0
+  if src.len > 0
+    num_blocks = (src.len + bmax - 1) / bmax
+  end
+  bck_bytes: Usize = 0
+  if block_checksum
+    bck_bytes = 4
+  end
+  # Upper bound on output size: 15B header + sum(4B size + chunk_len + bck_bytes) + 4B endmark + 4B content_checksum
+  out_cap: Usize = 32 + src.len + num_blocks * (8 + bck_bytes)
+  out_sl = Heap.alloc_slice[U8](out_cap)
+  out = out_sl.ptr
+
+  lz4_put_u32_le(out, 0, lz4_frame_magic)
+  flg: U8 = 0x60 # version=01, B.Indep=1
+  if block_checksum
+    flg = flg | 0x10
+  end
+  if content_size
+    flg = flg | 0x08
+  end
+  if checksum
+    flg = flg | 0x04
+  end
+  out[4] = flg
+  out[5] = (bd_id << 4)
+  op: Usize = 6
+  if content_size
+    lz4_put_u64_le(out, op, src.len.to_u64)
+    op += 8
+  end
+  hc = ((xxh32_ptr(out.offset(4), op - 4, 0) >> 8) & 0xFF).to_u8
+  out[op] = hc
+  op += 1
+
+  ip: Usize = 0
+  while ip < src.len
+    chunk = src.len - ip
+    if chunk > bmax
+      chunk = bmax
+    end
+    # Reserve 4 bytes for block size; try compressing strictly smaller than chunk.
+    c_rc = compress_block(src.ptr.offset(ip.to_isize), chunk, out.offset((op + 4).to_isize), chunk - 1, level)
+    if c_rc > 0 and c_rc.to_usize < chunk
+      clen = c_rc.to_usize
+      lz4_put_u32_le(out, op, clen.to_u32)
+      op += 4
+      if block_checksum
+        bc = xxh32_ptr(out.offset(op.to_isize), clen, 0)
+        lz4_put_u32_le(out, op + clen, bc)
+        op += clen + 4
+      else
+        op += clen
+      end
+    else
+      lz4_put_u32_le(out, op, (chunk.to_u32 | 0x80000000.to_u32))
+      op += 4
+      _ = lz4_memcpy(out.offset(op.to_isize), src.ptr.offset(ip.to_isize), chunk)
+      if block_checksum
+        bc = xxh32_ptr(out.offset(op.to_isize), chunk, 0)
+        lz4_put_u32_le(out, op + chunk, bc)
+        op += chunk + 4
+      else
+        op += chunk
+      end
+    end
+    ip += chunk
+  end
+
+  # EndMark
+  lz4_put_u32_le(out, op, 0)
+  op += 4
+
+  if checksum
+    cc = xxh32_ptr(src.ptr, src.len, 0)
+    lz4_put_u32_le(out, op, cc)
+    op += 4
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, op, true))
+end
+
+def ensure_out_cap(buf_ptr: Ptr[Slice[U8]], cap_ptr: Ptr[Usize], used: Usize, needed: Usize) -> Bool
+  if needed <= cap_ptr.*
+    return true
+  end
+  new_cap = cap_ptr.*
+  if new_cap < 1024
+    new_cap = 1024
+  end
+  while new_cap < needed
+    if new_cap > 0x3FFFFFFF.to_usize
+      new_cap = needed
+      break
+    end
+    new_cap = new_cap * 2
+  end
+  if new_cap < needed
+    new_cap = needed
+  end
+  next_sl = Heap.alloc_slice[U8](new_cap)
+  old_sl = buf_ptr.*
+  if old_sl.len > 0
+    if used > 0
+      _ = lz4_memcpy(next_sl.ptr, old_sl.ptr, used)
+    end
+    Heap.free_slice(old_sl)
+  end
+  buf_ptr.* = next_sl
+  cap_ptr.* = new_cap
+  true
+end
+
+def decompress_frame(src: Slice[U8]) -> Result[DecodedBuffer, String]
+  if src.len < 4
+    return Result[DecodedBuffer, String].err("truncated lz4 stream")
+  end
+
+  out_cap: Usize = 4096
+  if src.len * 3 > out_cap
+    out_cap = src.len * 3
+  end
+  if out_cap > 67108864
+    out_cap = 67108864
+  end
+  out_sl = Heap.alloc_slice[U8](out_cap)
+  out_len: Usize = 0
+
+  ip: Usize = 0
+  saw_frame = false
+
+  while ip < src.len
+    if ip + 4 > src.len
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("trailing truncated bytes in lz4 stream")
+    end
+    magic = lz4_get_u32_le(src.ptr, ip)
+    if (magic & lz4_skip_magic_mask) == lz4_skip_magic_base
+      if ip + 8 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated lz4 skippable frame")
+      end
+      ssz = lz4_get_u32_le(src.ptr, ip + 4).to_usize
+      ip += 8
+      if ssz > src.len - ip
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated lz4 skippable frame payload")
+      end
+      ip += ssz
+      saw_frame = true
+      next
+    end
+
+    mres = parse_lz4_header_at(src, ip)
+    meta = Lz4Meta.new(0, false, false, false, false, false, 0, 0, 0, 0, 0)
+    match mres
+    when .err(e)
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err(e)
+    when .ok(m)
+      meta = m
+    end
+
+    if meta.has_dict_id and meta.dict_id != 0
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("lz4 external dictionaries are not supported")
+    end
+
+    ip += meta.header_len
+    frame_start = out_len
+    saw_frame = true
+
+    if meta.has_content_size and ip + 4 <= src.len
+      hint_max: Usize = 67108864
+      if src.len < 4194304
+        hint_max = src.len * 16
+      end
+      if hint_max < 65536
+        hint_max = 65536
+      end
+      pre_sz = hint_max
+      if meta.content_size < hint_max.to_u64
+        pre_sz = meta.content_size.to_usize
+      end
+      want_cap = frame_start + pre_sz
+      if !ensure_out_cap(&out_sl, &out_cap, out_len, want_cap)
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("lz4 output allocation failed")
+      end
+    end
+
+    while true
+      if ip + 4 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated lz4 block size")
+      end
+      raw_bs = lz4_get_u32_le(src.ptr, ip)
+      ip += 4
+      if raw_bs == 0
+        break
+      end
+
+      is_uncomp = (raw_bs & 0x80000000.to_u32) != 0
+      blen = (raw_bs & 0x7FFFFFFF.to_u32).to_usize
+      if blen == 0 or blen > meta.block_max_size or blen > src.len - ip
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("invalid lz4 block size #{blen}")
+      end
+
+      if meta.block_checksum
+        if blen + 4 > src.len - ip
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("truncated lz4 block checksum")
+        end
+        got_bc = xxh32_ptr(src.ptr.offset(ip.to_isize), blen, 0)
+        exp_bc = lz4_get_u32_le(src.ptr, ip + blen)
+        if got_bc != exp_bc
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("lz4 block checksum mismatch")
+        end
+      end
+
+      if !ensure_out_cap(&out_sl, &out_cap, out_len, out_len + meta.block_max_size)
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("lz4 output allocation failed")
+      end
+
+      if is_uncomp
+        _ = lz4_memcpy(out_sl.ptr.offset(out_len.to_isize), src.ptr.offset(ip.to_isize), blen)
+        out_len += blen
+      else
+        prefix_start = out_len
+        if !meta.block_indep
+          if out_len - frame_start <= lz4_max_dist
+            prefix_start = frame_start
+          else
+            prefix_start = out_len - lz4_max_dist
+          end
+        end
+        dec_n = decompress_block_with_prefix(
+          src.ptr.offset(ip.to_isize),
+          blen,
+          out_sl.ptr,
+          out_len,
+          meta.block_max_size,
+          prefix_start
+        )
+        if dec_n < 0
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("corrupt lz4 compressed block")
+        end
+        out_len += dec_n.to_usize
+      end
+
+      ip += blen
+      if meta.block_checksum
+        ip += 4
+      end
+    end
+
+    frame_out_len = out_len - frame_start
+    if meta.has_content_size and frame_out_len.to_u64 != meta.content_size
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("lz4 content size mismatch")
+    end
+
+    if meta.content_checksum
+      if ip + 4 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated lz4 content checksum")
+      end
+      got_cc = xxh32_ptr(out_sl.ptr.offset(frame_start.to_isize), frame_out_len, 0)
+      exp_cc = lz4_get_u32_le(src.ptr, ip)
+      if got_cc != exp_cc
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("lz4 content checksum mismatch")
+      end
+      ip += 4
+    end
+  end
+
+  if !saw_frame
+    Heap.free_slice(out_sl)
+    return Result[DecodedBuffer, String].err("empty lz4 stream")
+  end
+
+  if out_len == 0
+    Heap.free_slice(out_sl)
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new("".slice(0, 0), 0, false))
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, out_len, true))
+end

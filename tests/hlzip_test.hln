@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Roundtrip and stream integration tests for vendored standalone BSD-3-Clause HLZ1, LZ4, and Zstd codecs.
+
+import "std/test" as test
+import "std/result"
+import "std/fs" as fs
+import "src/compress/hlzip/lib" as hlzip
+import "src/image/detect" as detect
+import "src/image/stream" as stream
+
+def make_sample() -> Array[U8]
+  out = Array[U8].new()
+  pattern = "cinderboot-hlzip-roundtrip-block-0123456789abcdef\n"
+  ps = pattern.slice(0, pattern.len)
+  r = 0
+  while r < 40
+    i: Usize = 0
+    while i < ps.len
+      out.push(ps[i])
+      i = i + 1
+    end
+    r = r + 1
+  end
+  out
+end
+
+def assert_bytes_eq(a: Slice[U8], b: Slice[U8], msg: String) -> Void
+  test.assert_eq_i64(a.len.to_i64(), b.len.to_i64(), msg)
+  i: Usize = 0
+  while i < a.len && i < b.len
+    if a[i] != b[i]
+      test.assert(false, msg)
+      return
+    end
+    i = i + 1
+  end
+end
+
+def test_hlz1_roundtrip() -> Void
+  src = make_sample()
+  cfg = hlzip.default_config(5, 2)
+  cres = hlzip.compress_bytes(src.slice(0, src.len), cfg)
+  test.assert(cres.is_ok(), "hlz1 compress ok")
+  comp = cres.expect("hlz1 compress failed")
+  comp_slice = comp.as_slice()
+  hdr = hlzip.parse_header(comp_slice)
+  test.assert(hdr.is_ok(), "hlz1 header ok")
+  dres = hlzip.decompress_bytes(comp_slice, 2)
+  test.assert(dres.is_ok(), "hlz1 decompress ok")
+  dec = dres.expect("hlz1 decompress failed")
+  assert_bytes_eq(src.slice(0, src.len), dec.as_slice(), "hlz1 roundtrip bytes")
+  comp.free_buf()
+  dec.free_buf()
+end
+
+def test_lz4_roundtrip() -> Void
+  src = make_sample()
+  cres = hlzip.compress_lz4(src.slice(0, src.len), 1, true)
+  test.assert(cres.is_ok(), "lz4 compress ok")
+  comp = cres.expect("lz4 compress failed")
+  comp_slice = comp.as_slice()
+  hdr = hlzip.parse_lz4_header(comp_slice)
+  test.assert(hdr.is_ok(), "lz4 header ok")
+  dres = hlzip.decompress_lz4(comp_slice)
+  test.assert(dres.is_ok(), "lz4 decompress ok")
+  dec = dres.expect("lz4 decompress failed")
+  assert_bytes_eq(src.slice(0, src.len), dec.as_slice(), "lz4 roundtrip bytes")
+  comp.free_buf()
+  dec.free_buf()
+end
+
+def test_zstd_roundtrip() -> Void
+  src = make_sample()
+  cres = hlzip.compress_zstd(src.slice(0, src.len), 3, true)
+  test.assert(cres.is_ok(), "zstd compress ok")
+  comp = cres.expect("zstd compress failed")
+  comp_slice = comp.as_slice()
+  hdr = hlzip.parse_zstd_header(comp_slice)
+  test.assert(hdr.is_ok(), "zstd header ok")
+  dres = hlzip.decompress_zstd(comp_slice)
+  test.assert(dres.is_ok(), "zstd decompress ok")
+  dec = dres.expect("zstd decompress failed")
+  assert_bytes_eq(src.slice(0, src.len), dec.as_slice(), "zstd roundtrip bytes")
+  comp.free_buf()
+  dec.free_buf()
+end
+
+def verify_compressed_stream(img_path: String, expected: Slice[U8], ext_label: String) -> Void
+  ires = detect.inspect(img_path)
+  test.assert(ires.is_ok(), "#{ext_label} detect ok")
+  info = ires.expect("#{ext_label} detect failed")
+  test.assert_eq_str(info.kind, detect.kind_compressed_raw(), "#{ext_label} detect kind")
+  test.assert_eq_str(info.recommended_mode, "raw", "#{ext_label} detect mode")
+  test.assert_eq_str(info.summary, "Compressed Disk Image (#{ext_label}) • Raw Stream Mode", "#{ext_label} detect summary")
+
+  rs_res = stream.open_raw_stream(img_path)
+  test.assert(rs_res.is_ok(), "#{ext_label} open_raw_stream ok")
+  rs = rs_res.expect("#{ext_label} open_raw_stream failed")
+  defer rs.close()
+
+  test.assert(rs.compressed, "#{ext_label} stream marked compressed")
+  test.assert_eq_i64(rs.expected_size, expected.len.to_i64(), "#{ext_label} expected_size")
+
+  collected = Array[U8].new()
+  chunk = Heap.alloc_slice[U8](128)
+  defer Heap.free_slice(chunk)
+  while true
+    n_res = rs.read(chunk)
+    test.assert(n_res.is_ok(), "#{ext_label} stream read ok")
+    n = n_res.expect("#{ext_label} stream read failed")
+    if n == 0
+      break
+    end
+    i: Usize = 0
+    while i < n
+      collected.push(chunk[i])
+      i = i + 1
+    end
+  end
+  assert_bytes_eq(expected, collected.slice(0, collected.len), "#{ext_label} stream payload")
+
+  rs.close()
+  after_close = rs.read(chunk)
+  test.assert(after_close.is_err(), "#{ext_label} read after close errors")
+end
+
+def test_stream_and_detect_hlzip_formats() -> Void
+  src = make_sample()
+  src_slice = src.slice(0, src.len)
+  tmp_dir = fs.temp_dir()
+  hlz_path = "#{tmp_dir}/cinderboot_h_test_stream.hlz"
+  lz4_path = "#{tmp_dir}/cinderboot_h_test_stream.lz4"
+  zst_path = "#{tmp_dir}/cinderboot_h_test_stream.zst"
+  empty_path = "#{tmp_dir}/cinderboot_h_test_empty.hlz"
+  bad_path = "#{tmp_dir}/cinderboot_h_test_bad.zst"
+
+  defer fs.remove(hlz_path)
+  defer fs.remove(lz4_path)
+  defer fs.remove(zst_path)
+  defer fs.remove(empty_path)
+  defer fs.remove(bad_path)
+
+  cfg = hlzip.default_config(5, 2)
+  hlz_comp = hlzip.compress_bytes(src_slice, cfg).expect("hlz compress for stream")
+  defer hlz_comp.free_buf()
+  test.assert(fs.write_bytes(hlz_path, hlz_comp.as_slice()), "write temp hlz")
+  verify_compressed_stream(hlz_path, src_slice, "HLZ")
+
+  lz4_comp = hlzip.compress_lz4(src_slice, 1, true).expect("lz4 compress for stream")
+  defer lz4_comp.free_buf()
+  test.assert(fs.write_bytes(lz4_path, lz4_comp.as_slice()), "write temp lz4")
+  verify_compressed_stream(lz4_path, src_slice, "LZ4")
+
+  zst_comp = hlzip.compress_zstd(src_slice, 3, true).expect("zst compress for stream")
+  defer zst_comp.free_buf()
+  test.assert(fs.write_bytes(zst_path, zst_comp.as_slice()), "write temp zst")
+  verify_compressed_stream(zst_path, src_slice, "ZST")
+
+  empty_buf = Array[U8].new()
+  test.assert(fs.write_bytes(empty_path, empty_buf.slice(0, 0)), "write empty hlz")
+  test.assert(stream.open_raw_stream(empty_path).is_err(), "empty hlz fails open_raw_stream")
+
+  bad_str = "not-a-valid-zstd-frame"
+  test.assert(fs.write_bytes(bad_path, bad_str.slice(0, bad_str.len)), "write corrupt zst")
+  test.assert(stream.open_raw_stream(bad_path).is_err(), "corrupt zst fails open_raw_stream")
+end

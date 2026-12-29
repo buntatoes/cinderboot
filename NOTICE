@@ -1,0 +1,18 @@
+Cinderboot
+Required Notice: Copyright (c) 2026 buntatoes (https://github.com/buntatoes/cinderboot)
+Licensed under the GNU Lesser General Public License v2.1 (LGPL-2.1) (LGPL-2.1-only)
+Source repository: https://github.com/buntatoes/cinderboot
+
+Source code is licensed under the GNU Lesser General Public License v2.1 (LGPL-2.1)
+(LGPL-2.1-only). See LICENSE for details.
+
+Standalone vendored codecs under src/compress/hlzip/ (HLZ1, LZ4, and Zstandard
+RFC 8878) are Copyright (c) 2026 buntatoes and licensed separately under the
+BSD 3-Clause License (see src/compress/hlzip/LICENSE). They depend only on H's
+standard library and do not link against external packages.
+
+Brand, Name & Logo Reservation:
+The Cinderboot name, wordmark, and logo artwork are Copyright (c) 2026
+buntatoes. All rights reserved. The source license does not grant permission
+to use these names, wordmarks, or logos except as required for reasonable
+and customary attribution of origin.

@@ -1,0 +1,645 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Parallel block-framed .hlz container (HLZ1):
+#   Header (24 bytes):
+#     [0..3]   : "HLZ1"
+#     [4]      : version = 1
+#     [5]      : flags (bit 0 = per-block CRC32)
+#     [6..7]   : reserved (0)
+#     [8..11]  : block_size (U32 LE)
+#     [12..15] : num_blocks (U32 LE)
+#     [16..23] : orig_total_size (U64 LE)
+#
+#   Block (13-byte header + comp_len payload):
+#     [0..3]   : raw_len (U32 LE)
+#     [4..7]   : comp_len (U32 LE)
+#     [8]      : mode (bits 0..1: 0=store, 2=lz_tans, 3=tans_raw) | (filter << 2)
+#     [9..12]  : crc32_raw (U32 LE)
+
+import "std/result" as result
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/hash/crc32" as crc32
+import filter
+import tans
+import lz
+
+const hlz_hdr_size: Usize = 24
+const hlz_blk_hdr: Usize = 13
+
+const mode_store: U8 = 0
+const mode_lz_tans: U8 = 2
+const mode_tans_raw: U8 = 3
+
+extern "C" def cd_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+@[nogc]
+def cd_get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def cd_put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def cd_get_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = cd_get_u32_le(p, off).to_u64
+  hi = cd_get_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def cd_put_u64_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  cd_put_u32_le(p, off, (v & 0xFFFFFFFF).to_u32)
+  cd_put_u32_le(p, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+struct CompConfig
+  level: I32
+  threads: I32
+  block_size: Usize
+  filter_override: I32
+  checksum: Bool
+end
+
+def default_config(level: I32 = 5, threads: I32 = 4) -> CompConfig
+  lv = level
+  if lv < 1
+    lv = 1
+  elsif lv > 9
+    lv = 9
+  end
+  th = threads
+  if th < 1
+    th = 1
+  elsif th > 32
+    th = 32
+  end
+  bs: Usize = 1048576
+  if lv >= 7
+    bs = 2097152
+  end
+  CompConfig.new(lv, th, bs, -1, true)
+end
+
+struct HlzMeta
+  version: U8
+  flags: U8
+  block_size: Usize
+  num_blocks: Usize
+  orig_size: U64
+  comp_total: Usize
+end
+
+class DecodedBuffer
+  data: Slice[U8]
+  len: Usize
+  owned: Bool
+
+  def initialize(@data: Slice[U8], @len: Usize, @owned: Bool) -> Void
+  end
+
+  def free_buf() -> Void
+    if @owned and @data.len > 0
+      Heap.free_slice(@data)
+      @owned = false
+    end
+  end
+
+  def as_slice() -> Slice[U8]
+    if @len == 0
+      return "".slice(0, 0)
+    end
+    @data.slice(0, @len)
+  end
+end
+
+@[nogc]
+def compress_single_block(
+    raw_sl: Slice[U8],
+    level: I32,
+    filter_override: I32,
+    out_buf: Ptr[Slice[U8]],
+    out_len: Ptr[Usize],
+    out_mf: Ptr[U8],
+    out_crc: Ptr[U32]
+  ) -> Bool
+  raw_len = raw_sl.len
+  if raw_len == 0
+    out_len.* = 0
+    out_mf.* = mode_store
+    out_crc.* = 0
+    return true
+  end
+
+  raw = raw_sl.ptr
+  out_crc.* = crc32.checksum(raw_sl)
+
+  flt: U8 = filter.filter_none
+  if filter_override >= 0 and filter_override <= 3
+    flt = filter_override.to_u8
+  else
+    flt = filter.detect_best_filter(raw, raw_len)
+  end
+
+  comp_sl = Heap.alloc_slice[U8](raw_len + 128)
+  comp_buf = comp_sl.ptr
+
+  best_len = raw_len
+  best_mode = mode_store
+  best_flt = filter.filter_none
+
+  cand_flt = flt
+  trials: I32 = 1
+  if cand_flt != filter.filter_none and level >= 7 and filter_override < 0
+    trials = 2
+  end
+
+  has_work = (cand_flt != filter.filter_none)
+  work_alloc: Usize = 1
+  if has_work
+    work_alloc = raw_len
+  end
+  work_sl = Heap.alloc_slice[U8](work_alloc)
+  defer Heap.free_slice(work_sl)
+
+  tmp_sl = Heap.alloc_slice[U8](raw_len + 128)
+  defer Heap.free_slice(tmp_sl)
+  cb = tmp_sl.ptr
+
+  t_idx: I32 = 0
+  while t_idx < trials
+    cur_flt = cand_flt
+    if t_idx == 1
+      cur_flt = filter.filter_none
+    end
+
+    src_in = raw
+    if cur_flt != filter.filter_none
+      filter.apply_filter_forward(cur_flt, raw, raw_len, work_sl.ptr)
+      src_in = work_sl.ptr
+    end
+
+    rc_lz = lz.lz_tans_compress(src_in, raw_len, level, cb, best_len)
+    if rc_lz > 0 and rc_lz.to_usize < best_len
+      best_len = rc_lz.to_usize
+      best_mode = mode_lz_tans
+      best_flt = cur_flt
+      _ = cd_memcpy(comp_buf, cb, best_len)
+    end
+
+    if best_mode == mode_store or raw_len <= 16384
+      rc_t = tans.tans_compress(src_in, raw_len, cb, best_len)
+      if rc_t > 0 and rc_t.to_usize < best_len
+        best_len = rc_t.to_usize
+        best_mode = mode_tans_raw
+        best_flt = cur_flt
+        _ = cd_memcpy(comp_buf, cb, best_len)
+      end
+    end
+
+    t_idx += 1
+  end
+
+  if best_mode == mode_store or best_len >= raw_len
+    _ = cd_memcpy(comp_buf, raw, raw_len)
+    out_len.* = raw_len
+    out_mf.* = mode_store
+  else
+    out_len.* = best_len
+    out_mf.* = (best_mode & 3) | ((best_flt & 7) << 2)
+  end
+
+  out_buf.* = comp_sl
+  true
+end
+
+@[nogc]
+def decompress_single_block(
+    comp: Ptr[U8],
+    comp_len: Usize,
+    mf: U8,
+    raw_len: Usize,
+    expected_crc: U32,
+    check_crc: Bool,
+    dst_sl: Slice[U8]
+  ) -> Bool
+  if raw_len == 0
+    return comp_len == 0
+  end
+
+  dst = dst_sl.ptr
+  mode = mf & 3
+  flt = (mf >> 2) & 7
+
+  if mode == mode_store
+    if comp_len != raw_len
+      return false
+    end
+    _ = cd_memcpy(dst, comp, raw_len)
+  elsif mode == mode_lz_tans
+    if lz.lz_tans_decompress(comp, comp_len, dst, raw_len) != 0
+      return false
+    end
+  elsif mode == mode_tans_raw
+    if tans.tans_decompress(comp, comp_len, dst, raw_len) != 0
+      return false
+    end
+  else
+    return false
+  end
+
+  if flt != filter.filter_none
+    if !filter.apply_filter_inverse(flt, dst, raw_len)
+      return false
+    end
+  end
+
+  if check_crc
+    got_crc = crc32.checksum(dst_sl)
+    if got_crc != expected_crc
+      return false
+    end
+  end
+
+  true
+end
+
+class BlockCompSlot
+  raw_off: Usize
+  raw_len: Usize
+  comp_sl: Slice[U8]
+  comp_len: Usize
+  mf: U8
+  crc: U32
+  ok: Bool
+
+  def initialize(@raw_off: Usize, @raw_len: Usize)
+    @comp_sl = "".slice(0, 0)
+    @comp_len = 0
+    @mf = 0
+    @crc = 0
+    @ok = false
+  end
+end
+
+class CompPool
+  src: Slice[U8]
+  cfg: CompConfig
+  slots: Array[BlockCompSlot]
+  next_idx: AtomicI32
+
+  def initialize(@src: Slice[U8], @cfg: CompConfig, @slots: Array[BlockCompSlot])
+    @next_idx = AtomicI32.new(0)
+  end
+end
+
+def run_comp_worker(pool: CompPool) -> Void
+  n = pool.slots.len.to_i32
+  while true
+    idx = pool.next_idx.fetch_add(1)
+    if idx >= n
+      break
+    end
+    sl = pool.slots[idx.to_usize]
+    csl = "".slice(0, 0)
+    clen: Usize = 0
+    mf: U8 = 0
+    crc: U32 = 0
+    ok = compress_single_block(
+      pool.src.slice(sl.raw_off, sl.raw_off + sl.raw_len),
+      pool.cfg.level,
+      pool.cfg.filter_override,
+      &csl,
+      &clen,
+      &mf,
+      &crc
+    )
+    if ok
+      sl.comp_sl = csl
+      sl.comp_len = clen
+      sl.mf = mf
+      sl.crc = crc
+      sl.ok = true
+    end
+  end
+end
+
+def compress_bytes(src: Slice[U8], cfg: CompConfig) -> Result[DecodedBuffer, String]
+  orig_n = src.len
+  bs = cfg.block_size
+  if bs < 4096
+    bs = 4096
+  end
+  if bs > 262144 and cfg.threads >= 2 and orig_n > 262144
+    th_u = cfg.threads.to_usize
+    if orig_n < bs * th_u
+      target_bs = orig_n / th_u
+      if target_bs < 262144
+        target_bs = 262144
+      end
+      if target_bs < bs
+        bs = target_bs
+      end
+    end
+  end
+
+  slots = Array[BlockCompSlot].new()
+  off: Usize = 0
+  while off < orig_n
+    cur_len = orig_n - off
+    if cur_len > bs
+      cur_len = bs
+    end
+    slots.push(BlockCompSlot.new(off, cur_len))
+    off += cur_len
+  end
+
+  if slots.len > 0
+    if cfg.threads <= 1 or slots.len == 1
+      i: Usize = 0
+      while i < slots.len
+        sl = slots[i]
+        csl = "".slice(0, 0)
+        clen: Usize = 0
+        mf: U8 = 0
+        crc: U32 = 0
+        ok = compress_single_block(
+          src.slice(sl.raw_off, sl.raw_off + sl.raw_len),
+          cfg.level,
+          cfg.filter_override,
+          &csl,
+          &clen,
+          &mf,
+          &crc
+        )
+        if !ok
+          j: Usize = 0
+          while j < i
+            if slots[j].comp_sl.len > 0
+              Heap.free_slice(slots[j].comp_sl)
+            end
+            j += 1
+          end
+          return Result[DecodedBuffer, String].err("compression failed on block #{i}")
+        end
+        sl.comp_sl = csl
+        sl.comp_len = clen
+        sl.mf = mf
+        sl.crc = crc
+        sl.ok = true
+        i += 1
+      end
+    else
+      pool = CompPool.new(src, cfg, slots)
+      nw = cfg.threads
+      if nw.to_usize > slots.len
+        nw = slots.len.to_i32
+      end
+      workers = Array[Thread].new()
+      wi: I32 = 0
+      while wi < nw
+        workers.push(thread.spawn(fn() -> Void do
+              run_comp_worker(pool)
+            end))
+        wi += 1
+      end
+      wj: Usize = 0
+      while wj < workers.len
+        _ = workers[wj].join()
+        wj += 1
+      end
+    end
+  end
+
+  total_out: Usize = hlz_hdr_size
+  si: Usize = 0
+  while si < slots.len
+    if !slots[si].ok
+      k: Usize = 0
+      while k < slots.len
+        if slots[k].comp_sl.len > 0
+          Heap.free_slice(slots[k].comp_sl)
+        end
+        k += 1
+      end
+      return Result[DecodedBuffer, String].err("compression failed on block #{si}")
+    end
+    total_out += hlz_blk_hdr + slots[si].comp_len
+    si += 1
+  end
+
+  out_sl = Heap.alloc_slice[U8](total_out)
+  out = out_sl.ptr
+
+  out[0] = 'H'
+  out[1] = 'L'
+  out[2] = 'Z'
+  out[3] = '1'
+  out[4] = 1
+  flg: U8 = 0
+  if cfg.checksum
+    flg = 1
+  end
+  out[5] = flg
+  out[6] = 0
+  out[7] = 0
+  cd_put_u32_le(out, 8, bs.to_u32)
+  cd_put_u32_le(out, 12, slots.len.to_u32)
+  cd_put_u64_le(out, 16, orig_n.to_u64)
+
+  op: Usize = hlz_hdr_size
+  bi: Usize = 0
+  while bi < slots.len
+    sl = slots[bi]
+    cd_put_u32_le(out, op, sl.raw_len.to_u32)
+    cd_put_u32_le(out, op + 4, sl.comp_len.to_u32)
+    out[op + 8] = sl.mf
+    cd_put_u32_le(out, op + 9, sl.crc)
+    op += hlz_blk_hdr
+    if sl.comp_len > 0
+      _ = cd_memcpy(out.offset(op.to_isize), sl.comp_sl.ptr, sl.comp_len)
+      op += sl.comp_len
+    end
+    if sl.comp_sl.len > 0
+      Heap.free_slice(sl.comp_sl)
+    end
+    bi += 1
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, total_out, true))
+end
+
+class BlockDecSlot
+  comp_off: Usize
+  comp_len: Usize
+  raw_off: Usize
+  raw_len: Usize
+  mf: U8
+  crc: U32
+  ok: Bool
+
+  def initialize(@comp_off: Usize, @comp_len: Usize, @raw_off: Usize, @raw_len: Usize, @mf: U8, @crc: U32)
+    @ok = false
+  end
+end
+
+class DecPool
+  src: Slice[U8]
+  dst: Slice[U8]
+  check_crc: Bool
+  slots: Array[BlockDecSlot]
+  next_idx: AtomicI32
+
+  def initialize(@src: Slice[U8], @dst: Slice[U8], @check_crc: Bool, @slots: Array[BlockDecSlot])
+    @next_idx = AtomicI32.new(0)
+  end
+end
+
+def run_dec_worker(pool: DecPool) -> Void
+  n = pool.slots.len.to_i32
+  while true
+    idx = pool.next_idx.fetch_add(1)
+    if idx >= n
+      break
+    end
+    sl = pool.slots[idx.to_usize]
+    sl.ok = decompress_single_block(
+      pool.src.ptr.offset(sl.comp_off.to_isize),
+      sl.comp_len,
+      sl.mf,
+      sl.raw_len,
+      sl.crc,
+      pool.check_crc,
+      pool.dst.slice(sl.raw_off, sl.raw_off + sl.raw_len)
+    )
+  end
+end
+
+def parse_header(src: Slice[U8]) -> Result[HlzMeta, String]
+  if src.len < hlz_hdr_size
+    return Result[HlzMeta, String].err("truncated hlz header")
+  end
+  if src[0] != 'H' or src[1] != 'L' or src[2] != 'Z' or src[3] != '1'
+    return Result[HlzMeta, String].err("invalid magic (not an HLZ1 archive)")
+  end
+  ver = src[4]
+  if ver != 1
+    return Result[HlzMeta, String].err("unsupported hlz version #{ver}")
+  end
+  flags = src[5]
+  bs = cd_get_u32_le(src.ptr, 8).to_usize
+  nb = cd_get_u32_le(src.ptr, 12).to_usize
+  orig_sz = cd_get_u64_le(src.ptr, 16)
+  if orig_sz > 0 and nb == 0
+    return Result[HlzMeta, String].err("corrupt hlz header: non-zero size with zero blocks")
+  end
+  Result[HlzMeta, String].ok(HlzMeta.new(ver, flags, bs, nb, orig_sz, src.len))
+end
+
+def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, String]
+  meta = parse_header(src)?
+  orig_total = meta.orig_size.to_usize
+  if meta.orig_size != orig_total.to_u64
+    return Result[DecodedBuffer, String].err("archive too large for address space")
+  end
+
+  if orig_total == 0
+    if src.len != hlz_hdr_size
+      return Result[DecodedBuffer, String].err("unexpected trailing bytes in empty archive")
+    end
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new("".slice(0, 0), 0, false))
+  end
+
+  slots = Array[BlockDecSlot].new()
+  ip: Usize = hlz_hdr_size
+  raw_cursor: Usize = 0
+  bi: Usize = 0
+  while bi < meta.num_blocks
+    if hlz_blk_hdr > src.len - ip
+      return Result[DecodedBuffer, String].err("truncated block header #{bi}")
+    end
+    rl = cd_get_u32_le(src.ptr, ip).to_usize
+    cl = cd_get_u32_le(src.ptr, ip + 4).to_usize
+    mf = src[ip + 8]
+    crc = cd_get_u32_le(src.ptr, ip + 9)
+    ip += hlz_blk_hdr
+    if cl > src.len - ip
+      return Result[DecodedBuffer, String].err("truncated block payload #{bi}")
+    end
+    if rl > orig_total - raw_cursor
+      return Result[DecodedBuffer, String].err("block #{bi} exceeds declared uncompressed size")
+    end
+    slots.push(BlockDecSlot.new(ip, cl, raw_cursor, rl, mf, crc))
+    ip += cl
+    raw_cursor += rl
+    bi += 1
+  end
+
+  if ip != src.len
+    return Result[DecodedBuffer, String].err("trailing garbage after hlz blocks")
+  end
+  if raw_cursor != orig_total
+    return Result[DecodedBuffer, String].err("block sizes do not match header orig_size")
+  end
+
+  dst_sl = Heap.alloc_slice[U8](orig_total)
+  check_crc = (meta.flags & 1) != 0
+
+  if threads <= 1 or slots.len == 1
+    di: Usize = 0
+    while di < slots.len
+      sl = slots[di]
+      ok = decompress_single_block(
+        src.ptr.offset(sl.comp_off.to_isize),
+        sl.comp_len,
+        sl.mf,
+        sl.raw_len,
+        sl.crc,
+        check_crc,
+        dst_sl.slice(sl.raw_off, sl.raw_off + sl.raw_len)
+      )
+      if !ok
+        Heap.free_slice(dst_sl)
+        return Result[DecodedBuffer, String].err("decompression or CRC-32 check failed at block #{di}")
+      end
+      di += 1
+    end
+  else
+    pool = DecPool.new(src, dst_sl, check_crc, slots)
+    nw = threads
+    if nw.to_usize > slots.len
+      nw = slots.len.to_i32
+    end
+    workers = Array[Thread].new()
+    wi: I32 = 0
+    while wi < nw
+      workers.push(thread.spawn(fn() -> Void do
+            run_dec_worker(pool)
+          end))
+      wi += 1
+    end
+    wj: Usize = 0
+    while wj < workers.len
+      _ = workers[wj].join()
+      wj += 1
+    end
+
+    vi: Usize = 0
+    while vi < slots.len
+      if !slots[vi].ok
+        Heap.free_slice(dst_sl)
+        return Result[DecodedBuffer, String].err("decompression or CRC-32 check failed at block #{vi}")
+      end
+      vi += 1
+    end
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(dst_sl, orig_total, true))
+end

@@ -1,0 +1,1290 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Asymmetric @[nogc] LZ77 + Repeat-Offset Matcher & Optimal Parser paired with
+# 4-way interleaved tANS literal, tag, and offset-slot streams.
+#
+# Encoded block payload layout (mode = 2, lz_tans):
+#   [0]       : stream_flags
+#                 bit 0 (1): lits tANS
+#                 bit 1 (2): tags tANS
+#                 bit 2 (4): extra varints tANS
+#                 bit 3 (8): bit-packed offset-slot mode (+12B offset header at [21..32])
+#                 bit 4 (16): off_codes tANS (when bit 3 is set)
+#   [1..4]    : num_seqs (U32 LE)
+#   [5..8]    : lit_raw_len (U32 LE)
+#   [9..12]   : lit_comp_len (U32 LE)
+#   [13..16]  : tag_comp_len (U32 LE)
+#   [17..20]  : ext_comp_len (U32 LE)
+#   if (stream_flags & 8) != 0:
+#     [21..24] : num_rep0 (U32 LE)
+#     [25..28] : oc_comp_len (U32 LE)
+#     [29..32] : ob_len (U32 LE)
+#   followed by lits_comp, tags_comp, extra_bytes[, off_codes_comp, off_bits].
+
+import tans
+
+const lz_window_max: Usize = 2097152
+const lz_hash_bits: U32 = 17
+const lz_hash_size: Usize = 131072
+const lz_hash_mask: Usize = 131071
+const lz_hash_bits_fast: U32 = 15
+const lz_hash_size_fast: Usize = 32768
+const lz_hash_mask_fast: Usize = 32767
+const lz_null_pos: U32 = 0xFFFFFFFF.to_u32
+const lz_dp_chunk: Usize = 65536
+
+extern "C" def lz_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def lz_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[nogc]
+def lz_get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def lz_put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def hash4_lz(v: U32) -> Usize
+  ((v * 2654435761.to_u32) >> (32 - lz_hash_bits)).to_usize & lz_hash_mask
+end
+
+@[nogc]
+def hash4_lz_fast(v: U32) -> Usize
+  ((v * 2654435761.to_u32) >> (32 - lz_hash_bits_fast)).to_usize & lz_hash_mask_fast
+end
+
+@[nogc]
+def lz_log2_u32(v: U32) -> U32
+  r: U32 = 0
+  x = v
+  while x >= 256
+    r += 8
+    x = x >> 8
+  end
+  while x >= 2
+    r += 1
+    x = x >> 1
+  end
+  r
+end
+
+@[nogc]
+def write_varint_u32(val: U32, dst: Ptr[U8], op_ptr: Ptr[Usize], cap: Usize) -> Bool
+  v = val
+  op = op_ptr.*
+  while v >= 128
+    if op >= cap
+      return false
+    end
+    dst[op] = ((v & 0x7F) | 0x80).to_u8
+    op += 1
+    v = v >> 7
+  end
+  if op >= cap
+    return false
+  end
+  dst[op] = v.to_u8
+  op_ptr.* = op + 1
+  true
+end
+
+@[nogc]
+def read_varint_u32(src: Ptr[U8], ip_ptr: Ptr[Usize], len: Usize) -> I64
+  ip = ip_ptr.*
+  v: U64 = 0
+  shift: U32 = 0
+  iters: I32 = 0
+  while iters < 5
+    if ip >= len
+      return -1
+    end
+    b = src[ip].to_u64
+    ip += 1
+    if iters == 4 and b > 0x0F
+      return -1
+    end
+    v = v | ((b & 0x7F) << shift)
+    if (b & 0x80) == 0
+      ip_ptr.* = ip
+      return v.to_i64
+    end
+    shift += 7
+    iters += 1
+  end
+  -1
+end
+
+@[nogc]
+def match_len_at(src: Ptr[U8], p1: Usize, p2: Usize, max_l: Usize) -> Usize
+  m: Usize = 0
+  while m + 8 <= max_l
+    a = lz_get_u32_le(src, p1 + m)
+    b = lz_get_u32_le(src, p2 + m)
+    if a != b
+      break
+    end
+    c = lz_get_u32_le(src, p1 + m + 4)
+    d = lz_get_u32_le(src, p2 + m + 4)
+    if c != d
+      m += 4
+      break
+    end
+    m += 8
+  end
+  while m < max_l and src[p1 + m] == src[p2 + m]
+    m += 1
+  end
+  m
+end
+
+struct LzOutStreams
+  lits: Ptr[U8]
+  lit_op: Usize
+  lit_cap: Usize
+  tags: Ptr[U8]
+  tag_op: Usize
+  tag_cap: Usize
+  extra: Ptr[U8]
+  ext_op: Usize
+  ext_cap: Usize
+  oc: Ptr[U8]
+  oc_op: Usize
+  oc_cap: Usize
+  ob: Ptr[U8]
+  ob_op: Usize
+  ob_cap: Usize
+  ob_acc: U64
+  ob_nbits: U32
+end
+
+@[nogc]
+def emit_seq(
+    src: Ptr[U8],
+    lit_start: Usize,
+    lit_len: Usize,
+    match_len: Usize,
+    rep_code: U32,
+    new_off: Usize,
+    outs: Ptr[LzOutStreams]
+  ) -> Bool
+  lo = outs.*.lit_op
+  if lo + lit_len > outs.*.lit_cap
+    return false
+  end
+  if lit_len > 0
+    _ = lz_memcpy(outs.*.lits.offset(lo.to_isize), src.offset(lit_start.to_isize), lit_len)
+    outs.*.lit_op = lo + lit_len
+  end
+
+  to = outs.*.tag_op
+  if to >= outs.*.tag_cap
+    return false
+  end
+
+  lc: U32 = 7
+  if lit_len < 7
+    lc = lit_len.to_u32
+  end
+  mc: U32 = 7
+  m_adj = match_len - 3
+  if m_adj < 7
+    mc = m_adj.to_u32
+  end
+
+  outs.*.tags[to] = ((rep_code & 3) | ((lc & 7) << 2) | ((mc & 7) << 5)).to_u8
+  outs.*.tag_op = to + 1
+
+  if rep_code == 0
+    oco = outs.*.oc_op
+    if oco >= outs.*.oc_cap
+      return false
+    end
+    slot = lz_log2_u32(new_off.to_u32)
+    outs.*.oc[oco] = slot.to_u8
+    outs.*.oc_op = oco + 1
+    if slot > 0
+      eb = new_off.to_u64 - (1.to_u64 << slot)
+      acc = outs.*.ob_acc | (eb << outs.*.ob_nbits)
+      nb = outs.*.ob_nbits + slot
+      obo = outs.*.ob_op
+      obc = outs.*.ob_cap
+      while nb >= 8
+        if obo >= obc
+          return false
+        end
+        outs.*.ob[obo] = (acc & 0xFF).to_u8
+        obo += 1
+        acc = acc >> 8
+        nb -= 8
+      end
+      outs.*.ob_op = obo
+      outs.*.ob_acc = acc
+      outs.*.ob_nbits = nb
+    end
+  end
+
+  if lc == 7
+    ext_op_cur = outs.*.ext_op
+    if !write_varint_u32((lit_len - 7).to_u32, outs.*.extra, &ext_op_cur, outs.*.ext_cap)
+      return false
+    end
+    outs.*.ext_op = ext_op_cur
+  end
+  if mc == 7
+    ext_op_cur2 = outs.*.ext_op
+    if !write_varint_u32((m_adj - 7).to_u32, outs.*.extra, &ext_op_cur2, outs.*.ext_cap)
+      return false
+    end
+    outs.*.ext_op = ext_op_cur2
+  end
+  true
+end
+
+@[nogc]
+def pack_split_streams(
+    outs: Ptr[LzOutStreams],
+    dst: Ptr[U8],
+    dst_cap: Usize
+  ) -> I64
+  # Flush remaining bits from off_bits bitbuffer
+  if outs.*.ob_nbits > 0
+    if outs.*.ob_op >= outs.*.ob_cap
+      return -1
+    end
+    outs.*.ob[outs.*.ob_op] = (outs.*.ob_acc & 0xFF).to_u8
+    outs.*.ob_op += 1
+    outs.*.ob_nbits = 0
+  end
+
+  if dst_cap < 33
+    return -1
+  end
+  op: Usize = 33
+  sflags: U8 = 8
+
+  lit_len = outs.*.lit_op
+  num_seqs = outs.*.tag_op
+  ext_len = outs.*.ext_op
+  num_rep0 = outs.*.oc_op
+  ob_len = outs.*.ob_op
+
+  # 1. Literals
+  lit_comp_len = lit_len
+  if lit_len >= 64
+    rc_l = tans.tans_compress(outs.*.lits, lit_len, dst.offset(op.to_isize), dst_cap - op)
+    if rc_l > 0 and rc_l.to_usize < lit_len
+      lit_comp_len = rc_l.to_usize
+      sflags = sflags | 1
+      op += lit_comp_len
+    else
+      if op + lit_len > dst_cap
+        return -1
+      end
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.lits, lit_len)
+      op += lit_len
+    end
+  else
+    if op + lit_len > dst_cap
+      return -1
+    end
+    if lit_len > 0
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.lits, lit_len)
+      op += lit_len
+    end
+  end
+
+  # 2. Sequence tags
+  tag_comp_len = num_seqs
+  if num_seqs >= 64
+    rc_t = tans.tans_compress(outs.*.tags, num_seqs, dst.offset(op.to_isize), dst_cap - op)
+    if rc_t > 0 and rc_t.to_usize < num_seqs
+      tag_comp_len = rc_t.to_usize
+      sflags = sflags | 2
+      op += tag_comp_len
+    else
+      if op + num_seqs > dst_cap
+        return -1
+      end
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.tags, num_seqs)
+      op += num_seqs
+    end
+  else
+    if op + num_seqs > dst_cap
+      return -1
+    end
+    if num_seqs > 0
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.tags, num_seqs)
+      op += num_seqs
+    end
+  end
+
+  # 3. Length overflow varints
+  ext_stored_len = ext_len
+  if ext_len >= 64 and op + 8 < dst_cap
+    rc_e = tans.tans_compress(outs.*.extra, ext_len, dst.offset((op + 4).to_isize), dst_cap - op - 4)
+    if rc_e > 0 and (rc_e.to_usize + 4) < ext_len
+      lz_put_u32_le(dst, op, ext_len.to_u32)
+      ext_stored_len = rc_e.to_usize + 4
+      sflags = sflags | 4
+      op += ext_stored_len
+    else
+      if op + ext_len > dst_cap
+        return -1
+      end
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.extra, ext_len)
+      op += ext_len
+    end
+  else
+    if op + ext_len > dst_cap
+      return -1
+    end
+    if ext_len > 0
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.extra, ext_len)
+      op += ext_len
+    end
+  end
+
+  # 4. Offset slots (0..21) compressed with 4-way tANS when smaller
+  oc_comp_len = num_rep0
+  if num_rep0 >= 64 and op < dst_cap
+    rc_o = tans.tans_compress(outs.*.oc, num_rep0, dst.offset(op.to_isize), dst_cap - op)
+    if rc_o > 0 and rc_o.to_usize < num_rep0
+      oc_comp_len = rc_o.to_usize
+      sflags = sflags | 16
+      op += oc_comp_len
+    else
+      if op + num_rep0 > dst_cap
+        return -1
+      end
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.oc, num_rep0)
+      op += num_rep0
+    end
+  else
+    if op + num_rep0 > dst_cap
+      return -1
+    end
+    if num_rep0 > 0
+      _ = lz_memcpy(dst.offset(op.to_isize), outs.*.oc, num_rep0)
+      op += num_rep0
+    end
+  end
+
+  # 5. Raw bit-packed lower offset bits
+  if op + ob_len > dst_cap
+    return -1
+  end
+  if ob_len > 0
+    _ = lz_memcpy(dst.offset(op.to_isize), outs.*.ob, ob_len)
+    op += ob_len
+  end
+
+  dst[0] = sflags
+  lz_put_u32_le(dst, 1, num_seqs.to_u32)
+  lz_put_u32_le(dst, 5, lit_len.to_u32)
+  lz_put_u32_le(dst, 9, lit_comp_len.to_u32)
+  lz_put_u32_le(dst, 13, tag_comp_len.to_u32)
+  lz_put_u32_le(dst, 17, ext_stored_len.to_u32)
+  lz_put_u32_le(dst, 21, num_rep0.to_u32)
+  lz_put_u32_le(dst, 25, oc_comp_len.to_u32)
+  lz_put_u32_le(dst, 29, ob_len.to_u32)
+
+  op.to_i64
+end
+
+@[nogc]
+def find_best_match(
+    src: Ptr[U8],
+    ip: Usize,
+    n: Usize,
+    cand_head: U32,
+    prev: Ptr[U32],
+    chain_len: Usize,
+    rep0: Usize,
+    rep1: Usize,
+    rep2: Usize,
+    out_len: Ptr[Usize],
+    out_rep: Ptr[U32],
+    out_off: Ptr[Usize]
+  ) -> Void
+  max_l = n - ip
+  best_l: Usize = 0
+  best_rep: U32 = 0
+  best_off: Usize = 0
+  best_score: I64 = -1
+
+  if rep0 > 0 and ip >= rep0 and max_l >= 3
+    m0 = match_len_at(src, ip - rep0, ip, max_l)
+    if m0 >= 3
+      sc0 = (m0 * 6 + 14).to_i64
+      best_l = m0
+      best_rep = 1
+      best_off = rep0
+      best_score = sc0
+    end
+  end
+  if rep1 > 0 and ip >= rep1 and max_l >= 3
+    m1 = match_len_at(src, ip - rep1, ip, max_l)
+    if m1 >= 3
+      sc1 = (m1 * 6 + 12).to_i64
+      if sc1 > best_score
+        best_l = m1
+        best_rep = 2
+        best_off = rep1
+        best_score = sc1
+      end
+    end
+  end
+  if rep2 > 0 and ip >= rep2 and max_l >= 3
+    m2 = match_len_at(src, ip - rep2, ip, max_l)
+    if m2 >= 3
+      sc2 = (m2 * 6 + 10).to_i64
+      if sc2 > best_score
+        best_l = m2
+        best_rep = 3
+        best_off = rep2
+        best_score = sc2
+      end
+    end
+  end
+
+  if best_l >= 128 or best_l >= max_l or ip + 4 > n
+    out_len.* = best_l
+    out_rep.* = best_rep
+    out_off.* = best_off
+    return
+  end
+
+  cand = cand_head
+  steps: Usize = 0
+  while cand != lz_null_pos and steps < chain_len
+    cpos = cand.to_usize
+    if cpos >= ip or (ip - cpos) > lz_window_max
+      break
+    end
+    off = ip - cpos
+    if best_l < 4 or (best_l < max_l and src[cpos + best_l] == src[ip + best_l])
+      ml = match_len_at(src, cpos, ip, max_l)
+      if ml >= 4
+        # Bit-accurate distance cost: ~4 bits tANS slot + log2(off) extra bits
+        off_pen = (4 + lz_log2_u32(off.to_u32)).to_i64
+        sc = (ml * 6).to_i64 - off_pen
+        if sc > best_score
+          best_l = ml
+          best_rep = 0
+          best_off = off
+          best_score = sc
+          if ml >= 128 or ml >= max_l
+            break
+          end
+        end
+      end
+    end
+    cand = prev[cpos]
+    steps += 1
+  end
+
+  out_len.* = best_l
+  out_rep.* = best_rep
+  out_off.* = best_off
+end
+
+# Optimal backward DP parser for a chunk src[seg_start..seg_end), keeping prior
+# hash chain context from [0..seg_start) so long cross-chunk matches work.
+@[nogc]
+def dp_compress_chunk(
+    src: Ptr[U8],
+    n: Usize,
+    seg_start: Usize,
+    seg_end: Usize,
+    head: Ptr[U32],
+    prev: Ptr[U32],
+    chain_len: Usize,
+    outs: Ptr[LzOutStreams],
+    rep0_p: Ptr[Usize],
+    rep1_p: Ptr[Usize],
+    rep2_p: Ptr[Usize],
+    lit_start_p: Ptr[Usize]
+  ) -> Bool
+  seg_len = seg_end - seg_start
+  if seg_len == 0
+    return true
+  end
+
+  cand_len_sl = Heap.alloc_slice[U32](seg_len)
+  defer Heap.free_slice(cand_len_sl)
+  cand_off_sl = Heap.alloc_slice[U32](seg_len)
+  defer Heap.free_slice(cand_off_sl)
+  price_sl = Heap.alloc_slice[U32](seg_len + 1)
+  defer Heap.free_slice(price_sl)
+  choice_len_sl = Heap.alloc_slice[U32](seg_len + 1)
+  defer Heap.free_slice(choice_len_sl)
+  choice_off_sl = Heap.alloc_slice[U32](seg_len + 1)
+  defer Heap.free_slice(choice_off_sl)
+
+  c_len = cand_len_sl.ptr
+  c_off = cand_off_sl.ptr
+  price = price_sl.ptr
+  ch_len = choice_len_sl.ptr
+  ch_off = choice_off_sl.ptr
+
+  i: Usize = 0
+  skip_scan_until: Usize = 0
+  while i < seg_len
+    ip = seg_start + i
+    c_len[i] = 0
+    c_off[i] = 0
+    if ip + 4 <= n
+      h = hash4_lz(lz_get_u32_le(src, ip))
+      cand = head[h]
+      prev[ip] = cand
+      head[h] = ip.to_u32
+
+      eff_chain = chain_len
+      if ip < skip_scan_until
+        eff_chain = 6
+      end
+
+      max_l = seg_end - ip
+      best_l: Usize = 0
+      best_off: Usize = 0
+      steps: Usize = 0
+      while cand != lz_null_pos and steps < eff_chain
+        cpos = cand.to_usize
+        if cpos >= ip or (ip - cpos) > lz_window_max
+          break
+        end
+        if best_l < 4 or (best_l < max_l and src[cpos + best_l] == src[ip + best_l])
+          ml = match_len_at(src, cpos, ip, max_l)
+          if ml >= 4 and ml > best_l
+            best_l = ml
+            best_off = ip - cpos
+            if ml >= 128 or ml >= max_l
+              break
+            end
+          end
+        end
+        cand = prev[cpos]
+        steps += 1
+      end
+      if best_l >= 48 and ip + best_l / 2 > skip_scan_until
+        skip_scan_until = ip + best_l / 2
+      end
+      c_len[i] = best_l.to_u32
+      c_off[i] = best_off.to_u32
+    end
+    i += 1
+  end
+
+  # Backward DP from seg_len down to 0 minimizing exact bit cost
+  price[seg_len] = 0
+  idx = seg_len
+  while idx > 0
+    idx -= 1
+
+    best_p = price[idx + 1] + 6
+    best_l: U32 = 1
+    best_o: U32 = 0
+
+    ml = c_len[idx].to_usize
+    moff = c_off[idx].to_usize
+    if ml >= 4
+      off_cost = 6 + lz_log2_u32(moff.to_u32)
+      test_l = ml
+      step_back: Usize = 1
+      if test_l > 24
+        step_back = test_l / 8
+      end
+      while test_l >= 4
+        extra_ml: U32 = 0
+        if test_l >= 10
+          extra_ml = 7
+        end
+        p_match = price[idx + test_l] + off_cost + extra_ml
+        if p_match < best_p
+          best_p = p_match
+          best_l = test_l.to_u32
+          best_o = moff.to_u32
+        end
+        if test_l <= 4
+          break
+        end
+        if test_l <= step_back + 4
+          test_l = 4
+        else
+          test_l -= step_back
+        end
+      end
+    end
+
+    price[idx] = best_p
+    ch_len[idx] = best_l
+    ch_off[idx] = best_o
+  end
+
+  # Forward replay along DP choices, substituting MRU repeat offsets where cheaper
+  pos: Usize = 0
+  r0 = rep0_p.*
+  r1 = rep1_p.*
+  r2 = rep2_p.*
+  lit_start = lit_start_p.*
+
+  while pos < seg_len
+    ip = seg_start + pos
+    cl = ch_len[pos].to_usize
+    co = ch_off[pos].to_usize
+
+    rep_hit: U32 = 0
+    rep_l: Usize = 0
+    max_seg = seg_end - ip
+    if max_seg >= 3
+      if r0 > 0 and ip >= r0
+        m0 = match_len_at(src, ip - r0, ip, max_seg)
+        if m0 >= 3 and ((cl == 1 and price[pos + m0] + 6 < price[pos]) or (cl >= 4 and m0 >= cl))
+          rep_hit = 1
+          rep_l = m0
+        end
+      end
+      if rep_hit == 0 and r1 > 0 and ip >= r1
+        m1 = match_len_at(src, ip - r1, ip, max_seg)
+        if m1 >= 3 and ((cl == 1 and price[pos + m1] + 6 < price[pos]) or (cl >= 4 and m1 >= cl))
+          rep_hit = 2
+          rep_l = m1
+        end
+      end
+      if rep_hit == 0 and r2 > 0 and ip >= r2
+        m2 = match_len_at(src, ip - r2, ip, max_seg)
+        if m2 >= 3 and ((cl == 1 and price[pos + m2] + 6 < price[pos]) or (cl >= 4 and m2 >= cl))
+          rep_hit = 3
+          rep_l = m2
+        end
+      end
+    end
+
+    if rep_hit != 0
+      if !emit_seq(src, lit_start, ip - lit_start, rep_l, rep_hit, 0, outs)
+        return false
+      end
+      if rep_hit == 2
+        tmp = r1
+        r1 = r0
+        r0 = tmp
+      elsif rep_hit == 3
+        tmp = r2
+        r2 = r1
+        r1 = r0
+        r0 = tmp
+      end
+      pos += rep_l
+      lit_start = ip + rep_l
+      next
+    end
+
+    if cl >= 4 and co > 0
+      rc: U32 = 0
+      if co == r0
+        rc = 1
+      elsif co == r1
+        rc = 2
+        r1 = r0
+        r0 = co
+      elsif co == r2
+        rc = 3
+        r2 = r1
+        r1 = r0
+        r0 = co
+      else
+        r2 = r1
+        r1 = r0
+        r0 = co
+      end
+      if !emit_seq(src, lit_start, ip - lit_start, cl, rc, co, outs)
+        return false
+      end
+      pos += cl
+      lit_start = ip + cl
+    else
+      pos += 1
+    end
+  end
+
+  rep0_p.* = r0
+  rep1_p.* = r1
+  rep2_p.* = r2
+  lit_start_p.* = lit_start
+  true
+end
+
+# Compress block src[0..n) with level 1..9 into dst[0..dst_cap).
+# Returns compressed payload length, or -1 if it would not shrink cleanly.
+@[nogc]
+def lz_tans_compress(src: Ptr[U8], n: Usize, level: I32, dst: Ptr[U8], dst_cap: Usize) -> I64
+  if n < 32 or dst_cap < 36
+    return -1
+  end
+
+  lits_sl = Heap.alloc_slice[U8](n + 16)
+  defer Heap.free_slice(lits_sl)
+  tags_sl = Heap.alloc_slice[U8](n / 2 + 16)
+  defer Heap.free_slice(tags_sl)
+  ext_sl = Heap.alloc_slice[U8](n / 2 + 64)
+  defer Heap.free_slice(ext_sl)
+  oc_sl = Heap.alloc_slice[U8](n / 2 + 16)
+  defer Heap.free_slice(oc_sl)
+  ob_sl = Heap.alloc_slice[U8](n + 64)
+  defer Heap.free_slice(ob_sl)
+
+  outs = LzOutStreams.new(
+    lits_sl.ptr, 0, n + 16,
+    tags_sl.ptr, 0, n / 2 + 16,
+    ext_sl.ptr, 0, n / 2 + 64,
+    oc_sl.ptr, 0, n / 2 + 16,
+    ob_sl.ptr, 0, n + 64,
+    0, 0
+  )
+
+  h_alloc = lz_hash_size
+  if level == 1
+    h_alloc = lz_hash_size_fast
+  end
+  head_sl = Heap.alloc_slice[U32](h_alloc)
+  defer Heap.free_slice(head_sl)
+  head = head_sl.ptr
+  _ = lz_memset(head.as_ptr[U8](), -1, h_alloc * 4)
+
+  prev_size: Usize = 1
+  if level >= 3
+    prev_size = n
+  end
+  prev_sl = Heap.alloc_slice[U32](prev_size)
+  defer Heap.free_slice(prev_sl)
+  prev = prev_sl.ptr
+
+  r0: Usize = 1
+  r1: Usize = 4
+  r2: Usize = 8
+  lit_start: Usize = 0
+
+  if level >= 6
+    chain_len: Usize = 20
+    if level >= 7
+      chain_len = 32
+    end
+    if level >= 9
+      chain_len = 64
+    end
+    seg_s: Usize = 0
+    while seg_s < n
+      seg_e = seg_s + lz_dp_chunk
+      if seg_e > n
+        seg_e = n
+      end
+      if !dp_compress_chunk(src, n, seg_s, seg_e, head, prev, chain_len, &outs, &r0, &r1, &r2, &lit_start)
+        return -1
+      end
+      seg_s = seg_e
+    end
+  elsif level >= 3
+    chain_len: Usize = 6
+    if level == 4
+      chain_len = 10
+    elsif level >= 5
+      chain_len = 16
+    end
+    ip: Usize = 0
+    while ip + 4 <= n
+      h = hash4_lz(lz_get_u32_le(src, ip))
+      cand_head = head[h]
+      prev[ip] = cand_head
+      head[h] = ip.to_u32
+
+      bl: Usize = 0
+      brep: U32 = 0
+      boff: Usize = 0
+      find_best_match(src, ip, n, cand_head, prev, chain_len, r0, r1, r2, &bl, &brep, &boff)
+
+      if bl >= 3
+        # Clean lazy lookahead at ip + 1 without mutating head/prev before deciding!
+        if ip + 5 <= n and bl < 64
+          h1 = hash4_lz(lz_get_u32_le(src, ip + 1))
+          cand1 = head[h1]
+          nl: Usize = 0
+          nrep: U32 = 0
+          noff: Usize = 0
+          find_best_match(src, ip + 1, n, cand1, prev, chain_len, r0, r1, r2, &nl, &nrep, &noff)
+
+          use_next = false
+          if nl >= bl + 2
+            use_next = true
+          elsif nrep != 0 and brep == 0 and nl >= bl
+            use_next = true
+          end
+          if use_next
+            ip += 1
+            next
+          end
+        end
+
+        if !emit_seq(src, lit_start, ip - lit_start, bl, brep, boff, &outs)
+          return -1
+        end
+        if brep == 2
+          t = r1
+          r1 = r0
+          r0 = t
+        elsif brep == 3
+          t = r2
+          r2 = r1
+          r1 = r0
+          r0 = t
+        elsif brep == 0
+          r2 = r1
+          r1 = r0
+          r0 = boff
+        end
+
+        end_p = ip + bl
+        cur = ip + 1
+        while cur < end_p and cur + 4 <= n
+          hc = hash4_lz(lz_get_u32_le(src, cur))
+          prev[cur] = head[hc]
+          head[hc] = cur.to_u32
+          cur += 1
+        end
+        ip = end_p
+        lit_start = ip
+      else
+        ip += 1
+      end
+    end
+  elsif level == 2
+    ip: Usize = 0
+    while ip + 4 <= n
+      ml: Usize = 0
+      rep_hit: U32 = 0
+      off_hit: Usize = 0
+
+      if r0 > 0 and ip >= r0
+        m0 = match_len_at(src, ip - r0, ip, n - ip)
+        if m0 >= 3
+          ml = m0
+          rep_hit = 1
+          off_hit = r0
+        end
+      end
+      if ml < 6
+        h = hash4_lz(lz_get_u32_le(src, ip))
+        cand = head[h]
+        head[h] = ip.to_u32
+        if cand != lz_null_pos
+          cpos = cand.to_usize
+          if ip > cpos and (ip - cpos) <= lz_window_max
+            gm = match_len_at(src, cpos, ip, n - ip)
+            if gm >= 4 and gm > ml
+              ml = gm
+              rep_hit = 0
+              off_hit = ip - cpos
+            end
+          end
+        end
+      end
+
+      if ml >= 3
+        if !emit_seq(src, lit_start, ip - lit_start, ml, rep_hit, off_hit, &outs)
+          return -1
+        end
+        if rep_hit == 0
+          r2 = r1
+          r1 = r0
+          r0 = off_hit
+        end
+        next_ip = ip + ml
+        if ml <= 32
+          cur = ip + 1
+          while cur < next_ip and cur + 4 <= n
+            head[hash4_lz(lz_get_u32_le(src, cur))] = cur.to_u32
+            cur += 2
+          end
+        end
+        ip = next_ip
+        lit_start = ip
+      else
+        ip += 1
+      end
+    end
+  else
+    # Level 1: cache-hot 15-bit hash + adaptive miss stride
+    ip: Usize = 0
+    miss_cnt: Usize = 0
+    while ip + 4 <= n
+      ml: Usize = 0
+      rep_hit: U32 = 0
+      off_hit: Usize = 0
+
+      if r0 > 0 and ip >= r0 and lz_get_u32_le(src, ip - r0) == lz_get_u32_le(src, ip)
+        ml = match_len_at(src, ip - r0, ip, n - ip)
+        rep_hit = 1
+        off_hit = r0
+      end
+      if ml < 6
+        h = hash4_lz_fast(lz_get_u32_le(src, ip))
+        cand = head[h]
+        head[h] = ip.to_u32
+        if cand != lz_null_pos
+          cpos = cand.to_usize
+          if ip > cpos and (ip - cpos) <= lz_window_max and lz_get_u32_le(src, cpos) == lz_get_u32_le(src, ip)
+            gm = match_len_at(src, cpos, ip, n - ip)
+            if gm > ml
+              ml = gm
+              rep_hit = 0
+              off_hit = ip - cpos
+            end
+          end
+        end
+      end
+
+      if ml >= 4
+        if !emit_seq(src, lit_start, ip - lit_start, ml, rep_hit, off_hit, &outs)
+          return -1
+        end
+        if rep_hit == 0
+          r2 = r1
+          r1 = r0
+          r0 = off_hit
+        end
+        miss_cnt = 0
+        next_ip = ip + ml
+        if next_ip + 4 <= n and ml >= 8
+          mid = ip + ml / 2
+          head[hash4_lz_fast(lz_get_u32_le(src, mid))] = mid.to_u32
+        end
+        ip = next_ip
+        lit_start = ip
+      else
+        miss_cnt += 1
+        step = 1 + (miss_cnt >> 5)
+        if step > 4
+          step = 4
+        end
+        ip += step
+      end
+    end
+  end
+
+  # Append remaining trailing literals
+  rem = n - lit_start
+  if rem > 0
+    if outs.lit_op + rem > outs.lit_cap
+      return -1
+    end
+    _ = lz_memcpy(outs.lits.offset(outs.lit_op.to_isize), src.offset(lit_start.to_isize), rem)
+    outs.lit_op += rem
+  end
+
+  pack_split_streams(&outs, dst, dst_cap)
+end
+
+@[nogc]
+def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usize) -> I32
+  if src_len < 21
+    return -1
+  end
+  sflags = src[0]
+  num_seqs = lz_get_u32_le(src, 1).to_usize
+  lit_raw_len = lz_get_u32_le(src, 5).to_usize
+  lit_comp_len = lz_get_u32_le(src, 9).to_usize
+  tag_comp_len = lz_get_u32_le(src, 13).to_usize
+  ext_len = lz_get_u32_le(src, 17).to_usize
+
+  has_off_bits = (sflags & 8) != 0
+  hdr_len: Usize = 21
+  num_rep0: Usize = 0
+  oc_comp_len: Usize = 0
+  ob_len: Usize = 0
+  if has_off_bits
+    if src_len < 33
+      return -1
+    end
+    hdr_len = 33
+    num_rep0 = lz_get_u32_le(src, 21).to_usize
+    oc_comp_len = lz_get_u32_le(src, 25).to_usize
+    ob_len = lz_get_u32_le(src, 29).to_usize
+    if num_rep0 > num_seqs
+      return -1
+    end
+  end
+
+  if lit_raw_len > orig_len or num_seqs > orig_len / 3
+    return -1
+  end
+  rem_src = src_len - hdr_len
+  if lit_comp_len > rem_src
+    return -1
+  end
+  rem_src -= lit_comp_len
+  if tag_comp_len > rem_src
+    return -1
+  end
+  rem_src -= tag_comp_len
+  if ext_len > rem_src
+    return -1
+  end
+  rem_src -= ext_len
+  if oc_comp_len > rem_src
+    return -1
+  end
+  rem_src -= oc_comp_len
+  if ob_len > rem_src
+    return -1
+  end
+
+  lits_alloc = lit_raw_len
+  if lits_alloc == 0
+    lits_alloc = 1
+  end
+  tags_alloc = num_seqs
+  if tags_alloc == 0
+    tags_alloc = 1
+  end
+
+  lits_sl = Heap.alloc_slice[U8](lits_alloc)
+  defer Heap.free_slice(lits_sl)
+  tags_sl = Heap.alloc_slice[U8](tags_alloc)
+  defer Heap.free_slice(tags_sl)
+  lits = lits_sl.ptr
+  tags = tags_sl.ptr
+
+  ip: Usize = hdr_len
+  if (sflags & 1) != 0
+    if tans.tans_decompress(src.offset(ip.to_isize), lit_comp_len, lits, lit_raw_len) != 0
+      return -1
+    end
+  else
+    if lit_comp_len != lit_raw_len
+      return -1
+    end
+    if lit_raw_len > 0
+      _ = lz_memcpy(lits, src.offset(ip.to_isize), lit_raw_len)
+    end
+  end
+  ip += lit_comp_len
+
+  if (sflags & 2) != 0
+    if tans.tans_decompress(src.offset(ip.to_isize), tag_comp_len, tags, num_seqs) != 0
+      return -1
+    end
+  else
+    if tag_comp_len != num_seqs
+      return -1
+    end
+    if num_seqs > 0
+      _ = lz_memcpy(tags, src.offset(ip.to_isize), num_seqs)
+    end
+  end
+  ip += tag_comp_len
+
+  ext_alloc: Usize = 1
+  ext_raw_len = ext_len
+  has_ext_tans = (sflags & 4) != 0
+  if has_ext_tans
+    if ext_len < 5
+      return -1
+    end
+    ext_raw_len = lz_get_u32_le(src, ip).to_usize
+    if ext_raw_len == 0 or ext_raw_len.to_u64 > orig_len.to_u64 * 2 + 1024
+      return -1
+    end
+    ext_alloc = ext_raw_len
+  end
+  ext_sl = Heap.alloc_slice[U8](ext_alloc)
+  defer Heap.free_slice(ext_sl)
+
+  extra = src.offset(ip.to_isize)
+  if has_ext_tans
+    if tans.tans_decompress(src.offset((ip + 4).to_isize), ext_len - 4, ext_sl.ptr, ext_raw_len) != 0
+      return -1
+    end
+    extra = ext_sl.ptr
+    ip += ext_len
+    ext_len = ext_raw_len
+  else
+    ip += ext_len
+  end
+
+  oc_alloc: Usize = 1
+  if has_off_bits and num_rep0 > 0
+    oc_alloc = num_rep0
+  end
+  oc_sl = Heap.alloc_slice[U8](oc_alloc)
+  defer Heap.free_slice(oc_sl)
+  off_codes = oc_sl.ptr
+  off_bits = src
+  if has_off_bits
+    if (sflags & 16) != 0
+      if tans.tans_decompress(src.offset(ip.to_isize), oc_comp_len, off_codes, num_rep0) != 0
+        return -1
+      end
+    else
+      if oc_comp_len != num_rep0
+        return -1
+      end
+      if num_rep0 > 0
+        _ = lz_memcpy(off_codes, src.offset(ip.to_isize), num_rep0)
+      end
+    end
+    ip += oc_comp_len
+    off_bits = src.offset(ip.to_isize)
+  end
+
+  ep: Usize = 0
+  oc_i: Usize = 0
+  ob_buf: U64 = 0
+  ob_cnt: U32 = 0
+  ob_ip: Usize = 0
+  lp: Usize = 0
+  op: Usize = 0
+
+  r0: Usize = 1
+  r1: Usize = 4
+  r2: Usize = 8
+
+  si: Usize = 0
+  while si < num_seqs
+    tag = tags[si].to_u32
+    si += 1
+
+    rep_c = tag & 3
+    lc = (tag >> 2) & 7
+    mc = (tag >> 5) & 7
+
+    off: Usize = 0
+    if rep_c == 0
+      if has_off_bits
+        if oc_i >= num_rep0
+          return -1
+        end
+        slot = off_codes[oc_i].to_u32
+        oc_i += 1
+        if slot > 22
+          return -1
+        end
+        if slot > 0
+          if ob_cnt < slot
+            if ob_cnt <= 31 and ob_ip + 4 <= ob_len
+              v32 = lz_get_u32_le(off_bits, ob_ip).to_u64
+              ob_buf = ob_buf | (v32 << ob_cnt)
+              ob_cnt += 32
+              ob_ip += 4
+            end
+            while ob_cnt <= 55 and ob_ip < ob_len
+              ob_buf = ob_buf | (off_bits[ob_ip].to_u64 << ob_cnt)
+              ob_cnt += 8
+              ob_ip += 1
+            end
+            if ob_cnt < slot
+              return -1
+            end
+          end
+          low = (ob_buf & ((1.to_u64 << slot) - 1)).to_usize
+          ob_buf = ob_buf >> slot
+          ob_cnt -= slot
+          off = (1.to_usize << slot) + low
+        else
+          off = 1
+        end
+      else
+        ov = read_varint_u32(extra, &ep, ext_len)
+        if ov < 0
+          return -1
+        end
+        off = ov.to_usize + 1
+      end
+      r2 = r1
+      r1 = r0
+      r0 = off
+    elsif rep_c == 1
+      off = r0
+    elsif rep_c == 2
+      off = r1
+      r1 = r0
+      r0 = off
+    else
+      off = r2
+      r2 = r1
+      r1 = r0
+      r0 = off
+    end
+
+    lit_len = lc.to_usize
+    if lc == 7
+      lv = read_varint_u32(extra, &ep, ext_len)
+      if lv < 0 or lv.to_u64 > (lit_raw_len - lp).to_u64 or lv.to_u64 + 7 > (lit_raw_len - lp).to_u64
+        return -1
+      end
+      lit_len = lv.to_usize + 7
+    end
+
+    mlen = mc.to_usize + 3
+    if mc == 7
+      mv = read_varint_u32(extra, &ep, ext_len)
+      if mv < 0 or mv.to_u64 > orig_len.to_u64 or mv.to_u64 + 10 > orig_len.to_u64
+        return -1
+      end
+      mlen = mv.to_usize + 10
+    end
+
+    if lit_len > lit_raw_len - lp or lit_len > orig_len - op
+      return -1
+    end
+    if lit_len > 0
+      if lit_len <= 8 and lp + 8 <= lit_raw_len and op + 8 <= orig_len
+        _ = lz_memcpy(dst.offset(op.to_isize), lits.offset(lp.to_isize), 8)
+      elsif lit_len <= 16 and lp + 16 <= lit_raw_len and op + 16 <= orig_len
+        _ = lz_memcpy(dst.offset(op.to_isize), lits.offset(lp.to_isize), 8)
+        _ = lz_memcpy(dst.offset((op + 8).to_isize), lits.offset((lp + 8).to_isize), 8)
+      else
+        _ = lz_memcpy(dst.offset(op.to_isize), lits.offset(lp.to_isize), lit_len)
+      end
+      lp += lit_len
+      op += lit_len
+    end
+
+    if off == 0 or off > op or mlen > orig_len - op
+      return -1
+    end
+    mpos = op - off
+    if off >= 8 and mlen <= 16 and op + 16 <= orig_len
+      _ = lz_memcpy(dst.offset(op.to_isize), dst.offset(mpos.to_isize), 8)
+      if mlen > 8
+        _ = lz_memcpy(dst.offset((op + 8).to_isize), dst.offset((mpos + 8).to_isize), 8)
+      end
+      op += mlen
+    elsif off >= mlen
+      _ = lz_memcpy(dst.offset(op.to_isize), dst.offset(mpos.to_isize), mlen)
+      op += mlen
+    else
+      k: Usize = 0
+      while k < mlen
+        dst[op + k] = dst[mpos + k]
+        k += 1
+      end
+      op += mlen
+    end
+  end
+
+  rem = lit_raw_len - lp
+  if op + rem != orig_len
+    return -1
+  end
+  if rem > 0
+    _ = lz_memcpy(dst.offset(op.to_isize), lits.offset(lp.to_isize), rem)
+  end
+
+  0
+end

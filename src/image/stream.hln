@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Transparent raw or compressed (.gz, .bz2, .zip, .hlz, .lz4, .zst) image sequential stream reader.
+
+import "std/result"
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+import "src/compress/gzip" as gzip
+import "src/compress/bzip2" as bzip2
+import "src/compress/zip" as zip
+import "src/compress/hlzip/codec"
+import "src/compress/hlzip/lib" as hlzip
+
+# Safety cap for in-memory hlzip (.hlz, .lz4, .zst) compressed input reads (1 GiB).
+const hlzip_max_file_bytes: I64 = 1073741824
+
+class RawStream
+  # kind: 0 = raw File, 1 = gzip, 2 = bzip2, 3 = zip, 4 = hlzip (.hlz/.lz4/.zst)
+  kind: I32
+  expected_size: I64
+  compressed: Bool
+  file: File?
+  gz: GzipReader?
+  bz: Bzip2Reader?
+  za: ZipArchive?
+  ze: ZipEntryReader?
+  hlz_buf: DecodedBuffer?
+  hlz_pos: Usize
+  closed: Bool
+
+  def initialize(
+    @kind: I32,
+    @expected_size: I64,
+    @compressed: Bool,
+    @file: File?,
+    @gz: GzipReader?,
+    @bz: Bzip2Reader?,
+    @za: ZipArchive?,
+    @ze: ZipEntryReader?,
+    @hlz_buf: DecodedBuffer?
+  )
+    @hlz_pos = 0
+    @closed = false
+  end
+
+  def read(out: Slice[U8]) -> Result[Usize, String]
+    if @closed
+      return Result[Usize, String].err("RawStream is closed")
+    end
+    if @kind == 0
+      f = @file
+      if f == nil
+        return Result[Usize, String].err("raw stream missing file handle")
+      end
+      return f.read(out)
+    elsif @kind == 1
+      g = @gz
+      if g == nil
+        return Result[Usize, String].err("gzip stream missing reader")
+      end
+      return g.read(out)
+    elsif @kind == 2
+      b = @bz
+      if b == nil
+        return Result[Usize, String].err("bzip2 stream missing reader")
+      end
+      return b.read(out)
+    elsif @kind == 4
+      dec = @hlz_buf
+      if dec == nil
+        return Result[Usize, String].err("hlzip stream missing decoded buffer")
+      end
+      src = dec.as_slice()
+      if @hlz_pos >= src.len
+        return Result[Usize, String].ok(0)
+      end
+      avail = src.len - @hlz_pos
+      n = out.len
+      if avail < n
+        n = avail
+      end
+      i: Usize = 0
+      while i < n
+        out[i] = src[@hlz_pos + i]
+        i += 1
+      end
+      @hlz_pos += n
+      return Result[Usize, String].ok(n)
+    end
+    z = @ze
+    if z == nil
+      return Result[Usize, String].err("zip stream missing entry reader")
+    end
+    z.read(out)
+  end
+
+  def close() -> Void
+    if @closed
+      return
+    end
+    @closed = true
+    z = @ze
+    if z != nil
+      z.close()
+    end
+    za = @za
+    if za != nil
+      za.close()
+    end
+    g = @gz
+    if g != nil
+      g.close()
+    end
+    b = @bz
+    if b != nil
+      b.close()
+    end
+    hb = @hlz_buf
+    if hb != nil
+      hb.free_buf()
+      @hlz_buf = nil
+    end
+    f = @file
+    if f != nil
+      f.close()
+    end
+  end
+end
+
+def read_file_exact_bounded(f: File, file_sz: I64, label: String) -> Result[Slice[U8], String]
+  if file_sz <= 0
+    return Result[Slice[U8], String].err("#{label} image is empty or has invalid size")
+  end
+  if file_sz > hlzip_max_file_bytes
+    return Result[Slice[U8], String].err("#{label} image exceeds 1 GiB in-memory decode limit")
+  end
+  buf = Heap.alloc_slice[U8](file_sz.to_usize)
+  total: Usize = 0
+  while total < buf.len
+    n_res = f.read(buf.slice(total, buf.len))
+    match n_res
+    when .ok(n)
+      if n == 0
+        Heap.free_slice(buf)
+        return Result[Slice[U8], String].err("unexpected EOF reading #{label} image")
+      end
+      total += n
+    when .err(e)
+      Heap.free_slice(buf)
+      return Result[Slice[U8], String].err("read #{label} image: #{e}")
+    end
+  end
+  Result[Slice[U8], String].ok(buf)
+end
+
+def open_raw_stream(img_path: String) -> Result[RawStream, String]
+  lower = str.to_lower(img_path)
+
+  if str.ends_with(lower, ".zip")
+    za = zip.open_file(img_path)?
+    chosen = za.pick_image_entry()
+    if chosen == nil
+      za.close()
+      return Result[RawStream, String].err("zip archive contains no image file: #{path.basename(img_path)}")
+    end
+    er_res = za.open_entry(chosen)
+    match er_res
+    when .ok(er)
+      return Result[RawStream, String].ok(
+        RawStream.new(3, chosen.uncomp_size.to_i64, true, nil, nil, nil, za, er, nil)
+      )
+    when .err(e)
+      za.close()
+      return Result[RawStream, String].err(e)
+    end
+  end
+
+  f = fs.open_read(img_path)?
+  sz_res = f.size()
+  file_sz: I64 = 0
+  match sz_res
+  when .ok(v)
+    file_sz = v
+  when .err(e)
+    f.close()
+    return Result[RawStream, String].err(e)
+  end
+
+  if str.ends_with(lower, ".gz")
+    gr_res = gzip.open_file(f)
+    match gr_res
+    when .ok(gr)
+      return Result[RawStream, String].ok(RawStream.new(1, -1, true, f, gr, nil, nil, nil, nil))
+    when .err(e)
+      f.close()
+      return Result[RawStream, String].err("open gzip stream: #{e}")
+    end
+  end
+
+  if str.ends_with(lower, ".bz2")
+    br = bzip2.open_file(f)
+    return Result[RawStream, String].ok(RawStream.new(2, -1, true, f, nil, br, nil, nil, nil))
+  end
+
+  if str.ends_with(lower, ".hlz") or str.ends_with(lower, ".lz4") or str.ends_with(lower, ".zst")
+    label = "hlz"
+    if str.ends_with(lower, ".lz4")
+      label = "lz4"
+    elsif str.ends_with(lower, ".zst")
+      label = "zst"
+    end
+    raw_res = read_file_exact_bounded(f, file_sz, label)
+    f.close()
+    raw = raw_res?
+    defer Heap.free_slice(raw)
+    dec_res = Result[DecodedBuffer, String].err("unsupported hlzip format")
+    if label == "hlz"
+      dec_res = hlzip.decompress_bytes(raw, 4)
+    elsif label == "lz4"
+      dec_res = hlzip.decompress_lz4(raw)
+    else
+      dec_res = hlzip.decompress_zstd(raw)
+    end
+    match dec_res
+    when .ok(dec)
+      return Result[RawStream, String].ok(
+        RawStream.new(4, dec.len.to_i64, true, nil, nil, nil, nil, nil, dec)
+      )
+    when .err(e)
+      return Result[RawStream, String].err("open #{label} stream: #{e}")
+    end
+  end
+
+  Result[RawStream, String].ok(RawStream.new(0, file_sz, false, f, nil, nil, nil, nil, nil))
+end

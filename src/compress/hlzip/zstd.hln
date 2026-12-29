@@ -1,0 +1,3306 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H Zstandard (RFC 8878) compressor and decompressor with xxh64 checksums.
+
+import "std/result" as result
+import codec
+
+const zstd_frame_magic: U32 = 0xFD2FB528
+const zstd_skip_magic_mask: U32 = 0xFFFFFFF0
+const zstd_skip_magic_base: U32 = 0x184D2A50
+
+const zstd_block_max: Usize = 131072
+const zstd_window_max: Usize = 134217728
+const zstd_enc_window_max: Usize = 2097152
+const zstd_max_huf_bits: U32 = 11
+
+const zstd_prime64_1: U64 = 0x9E3779B185EBCA87
+const zstd_prime64_2: U64 = 0xC2B2AE3D27D4EB4F
+const zstd_prime64_3: U64 = 0x165667B19E3779F9
+const zstd_prime64_4: U64 = 0x85EBCA77C2B2AE63
+const zstd_prime64_5: U64 = 0x27D4EB2F165667C5
+
+const zstd_hash_bits: U32 = 16
+const zstd_hash_size: Usize = 65536
+const zstd_hash_mask: Usize = 65535
+const zstd_null_pos: U32 = 0xFFFFFFFF
+
+const zstd_ll_default_dist: StaticArray[I16, 36] = [
+  4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2,
+  2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1
+]
+
+const zstd_of_default_dist: StaticArray[I16, 29] = [
+  1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
+]
+
+const zstd_ml_default_dist: StaticArray[I16, 53] = [
+  1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1
+]
+
+const zstd_ll_base: StaticArray[U32, 36] = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18,
+  20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536
+]
+
+const zstd_ll_extra: StaticArray[U8, 36] = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+  1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+]
+
+const zstd_ml_base: StaticArray[U32, 53] = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+  21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41,
+  43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539
+]
+
+const zstd_ml_extra: StaticArray[U8, 53] = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+  2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+]
+
+extern "C" def zstd_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def zstd_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[nogc]
+def zstd_get_u16_le(p: Ptr[U8], off: Usize) -> U16
+  (p[off].to_u16 | (p[off + 1].to_u16 << 8))
+end
+
+@[nogc]
+def zstd_put_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def zstd_get_u24_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16)
+end
+
+@[nogc]
+def zstd_put_u24_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+end
+
+@[nogc]
+def zstd_get_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def zstd_put_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def zstd_get_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = zstd_get_u32_le(p, off).to_u64
+  hi = zstd_get_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def zstd_put_u64_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  zstd_put_u32_le(p, off, (v & 0xFFFFFFFF).to_u32)
+  zstd_put_u32_le(p, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def zstd_log2_u32(v: U32) -> U32
+  if v == 0
+    return 0
+  end
+  31 - v.clz()
+end
+
+@[nogc]
+def xxh64_round(acc: U64, lane: U64) -> U64
+  (acc + lane * zstd_prime64_2).rotl(31) * zstd_prime64_1
+end
+
+@[nogc]
+def xxh64_merge_round(acc: U64, val: U64) -> U64
+  v = xxh64_round(0, val)
+  ((acc ^ v) * zstd_prime64_1) + zstd_prime64_4
+end
+
+@[nogc]
+def xxh64_ptr(p: Ptr[U8], len: Usize, seed: U64 = 0) -> U64
+  h64: U64 = 0
+  idx: Usize = 0
+  if len >= 32
+    v1 = seed + zstd_prime64_1 + zstd_prime64_2
+    v2 = seed + zstd_prime64_2
+    v3 = seed
+    v4 = seed - zstd_prime64_1
+    limit = len - 32
+    while idx <= limit
+      v1 = xxh64_round(v1, zstd_get_u64_le(p, idx))
+      v2 = xxh64_round(v2, zstd_get_u64_le(p, idx + 8))
+      v3 = xxh64_round(v3, zstd_get_u64_le(p, idx + 16))
+      v4 = xxh64_round(v4, zstd_get_u64_le(p, idx + 24))
+      idx += 32
+    end
+    h64 = v1.rotl(1) + v2.rotl(7) + v3.rotl(12) + v4.rotl(18)
+    h64 = xxh64_merge_round(h64, v1)
+    h64 = xxh64_merge_round(h64, v2)
+    h64 = xxh64_merge_round(h64, v3)
+    h64 = xxh64_merge_round(h64, v4)
+  else
+    h64 = seed + zstd_prime64_5
+  end
+
+  h64 = h64 + len.to_u64
+
+  while idx + 8 <= len
+    k1 = xxh64_round(0, zstd_get_u64_le(p, idx))
+    h64 = (h64 ^ k1).rotl(27) * zstd_prime64_1 + zstd_prime64_4
+    idx += 8
+  end
+
+  while idx + 4 <= len
+    h64 = (h64 ^ (zstd_get_u32_le(p, idx).to_u64 * zstd_prime64_1)).rotl(23) * zstd_prime64_2 + zstd_prime64_3
+    idx += 4
+  end
+
+  while idx < len
+    h64 = (h64 ^ (p[idx].to_u64 * zstd_prime64_5)).rotl(11) * zstd_prime64_1
+    idx += 1
+  end
+
+  h64 = h64 ^ (h64 >> 33)
+  h64 = h64 * zstd_prime64_2
+  h64 = h64 ^ (h64 >> 29)
+  h64 = h64 * zstd_prime64_3
+  h64 = h64 ^ (h64 >> 32)
+  h64
+end
+
+@[nogc]
+def xxh64(data: Slice[U8], seed: U64 = 0) -> U64
+  xxh64_ptr(data.ptr, data.len, seed)
+end
+
+# Backward bitstream reader (MSB-down from sentinel 1-bit in last byte).
+struct ZstdBitReader
+  src: Ptr[U8]
+  byte_pos: Usize
+  bit_buf: U64
+  bit_cnt: U32
+end
+
+@[nogc]
+def br_init(src: Ptr[U8], len: Usize, br: Ptr[ZstdBitReader]) -> Bool
+  if len == 0
+    return false
+  end
+  last = src[len - 1]
+  if last == 0
+    return false
+  end
+  top_bit = zstd_log2_u32(last.to_u32)
+  br.*.src = src
+  if len >= 8
+    br.*.byte_pos = len - 8
+    br.*.bit_buf = zstd_get_u64_le(src, len - 8)
+    br.*.bit_cnt = 56 + top_bit
+  else
+    acc: U64 = 0
+    i: Usize = 0
+    while i < len
+      acc = acc | (src[i].to_u64 << (i.to_u32 * 8))
+      i += 1
+    end
+    br.*.byte_pos = 0
+    br.*.bit_buf = acc
+    br.*.bit_cnt = ((len - 1).to_u32 * 8) + top_bit
+  end
+  true
+end
+
+@[nogc]
+def br_reload(br: Ptr[ZstdBitReader]) -> Void
+  bc = br.*.bit_cnt
+  bp = br.*.byte_pos
+  bb = br.*.bit_buf
+  s = br.*.src
+  if bc <= 31 and bp >= 4
+    bp -= 4
+    bb = (bb << 32) | zstd_get_u32_le(s, bp).to_u64
+    bc += 32
+  end
+  while bc <= 55 and bp > 0
+    bp -= 1
+    bb = (bb << 8) | s[bp].to_u64
+    bc += 8
+  end
+  br.*.bit_cnt = bc
+  br.*.byte_pos = bp
+  br.*.bit_buf = bb
+end
+
+# Read 0..32 bits; returns -1 on underflow.
+@[nogc]
+def br_read_bits(br: Ptr[ZstdBitReader], nb: U32) -> I64
+  if nb == 0
+    return 0
+  end
+  if br.*.bit_cnt < nb
+    br_reload(br)
+    if br.*.bit_cnt < nb
+      return -1
+    end
+  end
+  nc = br.*.bit_cnt - nb
+  br.*.bit_cnt = nc
+  mask = (1.to_u64 << nb) - 1
+  ((br.*.bit_buf >> nc) & mask).to_i64
+end
+
+@[nogc]
+def br_peek_huf(br: Ptr[ZstdBitReader], max_bits: U32) -> Usize
+  if br.*.bit_cnt < max_bits and br.*.byte_pos > 0
+    br_reload(br)
+  end
+  bc = br.*.bit_cnt
+  mask = (1.to_u64 << max_bits) - 1
+  if bc >= max_bits
+    return ((br.*.bit_buf >> (bc - max_bits)) & mask).to_usize
+  end
+  ((br.*.bit_buf << (max_bits - bc)) & mask).to_usize
+end
+
+@[nogc]
+def br_consume(br: Ptr[ZstdBitReader], nb: U32) -> Bool
+  if nb > br.*.bit_cnt
+    return false
+  end
+  br.*.bit_cnt -= nb
+  true
+end
+
+@[nogc]
+def br_is_done(br: Ptr[ZstdBitReader]) -> Bool
+  br.*.byte_pos == 0 and br.*.bit_cnt == 0
+end
+
+# Forward LSB-first bitstream writer.
+struct ZstdBitWriter
+  dst: Ptr[U8]
+  op: Usize
+  cap: Usize
+  bit_buf: U64
+  bit_cnt: U32
+end
+
+@[nogc]
+def bw_init(dst: Ptr[U8], cap: Usize, bw: Ptr[ZstdBitWriter]) -> Void
+  bw.*.dst = dst
+  bw.*.op = 0
+  bw.*.cap = cap
+  bw.*.bit_buf = 0
+  bw.*.bit_cnt = 0
+end
+
+@[nogc]
+def bw_write_bits(bw: Ptr[ZstdBitWriter], val: U64, nb: U32) -> Bool
+  if nb == 0
+    return true
+  end
+  mask = (1.to_u64 << nb) - 1
+  bb = bw.*.bit_buf | ((val & mask) << bw.*.bit_cnt)
+  bc = bw.*.bit_cnt + nb
+  p = bw.*.op
+  c = bw.*.cap
+  d = bw.*.dst
+  while bc >= 8
+    if p >= c
+      return false
+    end
+    d[p] = (bb & 0xFF).to_u8
+    p += 1
+    bb = bb >> 8
+    bc -= 8
+  end
+  bw.*.op = p
+  bw.*.bit_buf = bb
+  bw.*.bit_cnt = bc
+  true
+end
+
+@[nogc]
+def bw_close_with_sentinel(bw: Ptr[ZstdBitWriter]) -> I64
+  if !bw_write_bits(bw, 1, 1)
+    return -1
+  end
+  if bw.*.bit_cnt > 0
+    if bw.*.op >= bw.*.cap
+      return -1
+    end
+    bw.*.dst[bw.*.op] = (bw.*.bit_buf & 0xFF).to_u8
+    bw.*.op += 1
+    bw.*.bit_buf = 0
+    bw.*.bit_cnt = 0
+  end
+  bw.*.op.to_i64
+end
+
+@[nogc]
+def bw_flush_byte_align(bw: Ptr[ZstdBitWriter]) -> I64
+  if bw.*.bit_cnt > 0
+    if bw.*.op >= bw.*.cap
+      return -1
+    end
+    bw.*.dst[bw.*.op] = (bw.*.bit_buf & 0xFF).to_u8
+    bw.*.op += 1
+    bw.*.bit_buf = 0
+    bw.*.bit_cnt = 0
+  end
+  bw.*.op.to_i64
+end
+
+# FSE decode table up to accuracy_log = 9 (512 entries).
+# Packed entry: bits 0..7 = sym, bits 8..15 = nb_bits, bits 16..31 = base (0..511).
+struct ZstdFseDTable
+  tlog: U32
+  valid: Bool
+  entries: StaticArray[U32, 512]
+end
+
+@[nogc]
+def fse_pack_dentry(sym: U8, nb: U8, base: U16) -> U32
+  sym.to_u32 | (nb.to_u32 << 8) | (base.to_u32 << 16)
+end
+
+@[nogc]
+def fse_build_dtable(norm: Ptr[I16], max_sym: Usize, tlog: U32, tbl: Ptr[ZstdFseDTable]) -> Bool
+  if tlog > 9
+    return false
+  end
+  if tlog == 0
+    return false
+  end
+  tsize: Usize = (1.to_usize << tlog)
+  mask = tsize - 1
+  high_thresh: I32 = tsize.to_i32 - 1
+
+  sym_next = StaticArray[U32, 256].zero()
+  sym_tbl = StaticArray[U8, 512].zero()
+
+  s: Usize = 0
+  while s <= max_sym
+    p = norm[s]
+    if p == -1
+      if high_thresh < 0
+        return false
+      end
+      sym_tbl[high_thresh.to_usize] = s.to_u8
+      high_thresh -= 1
+      sym_next[s] = 1
+    elsif p > 0
+      sym_next[s] = p.to_u32
+    end
+    s += 1
+  end
+
+  step = (tsize >> 1) + (tsize >> 3) + 3
+  pos: Usize = 0
+  ht_u = high_thresh.to_i64
+  s = 0
+  while s <= max_sym
+    p = norm[s]
+    if p > 0
+      cnt = p.to_i32
+      c: I32 = 0
+      while c < cnt
+        sym_tbl[pos] = s.to_u8
+        pos = (pos + step) & mask
+        while pos.to_i64 > ht_u
+          pos = (pos + step) & mask
+        end
+        c += 1
+      end
+    end
+    s += 1
+  end
+
+  if pos != 0
+    return false
+  end
+
+  x: Usize = 0
+  while x < tsize
+    sb = sym_tbl[x]
+    si = sb.to_usize
+    ns = sym_next[si]
+    sym_next[si] = ns + 1
+    nb = tlog - zstd_log2_u32(ns)
+    base = ((ns << nb) - tsize.to_u32).to_u16
+    tbl.*.entries[x] = fse_pack_dentry(sb, nb.to_u8, base)
+    x += 1
+  end
+  tbl.*.tlog = tlog
+  tbl.*.valid = true
+  true
+end
+
+@[nogc]
+def fse_set_rle_dtable(sym: U8, tbl: Ptr[ZstdFseDTable]) -> Void
+  tbl.*.tlog = 0
+  tbl.*.valid = true
+  tbl.*.entries[0] = fse_pack_dentry(sym, 0, 0)
+end
+
+# Read FSE NCount table header from src[0..src_len). Returns bytes consumed, or -1 on error.
+@[nogc]
+def read_fse_ncount(
+    src: Ptr[U8],
+    src_len: Usize,
+    max_sym_limit: Usize,
+    max_log: U32,
+    norm: Ptr[I16],
+    out_max_sym: Ptr[Usize],
+    out_tlog: Ptr[U32]
+  ) -> I64
+  if src_len < 1
+    return -1
+  end
+  i: Usize = 0
+  while i < 256
+    norm[i] = 0
+    i += 1
+  end
+
+  bit_pos: Usize = 0
+  total_bits = src_len * 8
+
+  if bit_pos + 4 > total_bits
+    return -1
+  end
+  # Peek helper inline via byte/bit addressing
+  b_off = bit_pos >> 3
+  v4 = (src[b_off].to_u32 >> (bit_pos & 7).to_u32) & 0xF
+  tlog = v4 + 5
+  bit_pos += 4
+  if tlog > max_log or tlog > 9
+    return -1
+  end
+
+  tsize: I32 = (1.to_i32 << tlog)
+  rem: I32 = tsize + 1
+  sym: Usize = 0
+
+  while rem > 1 and sym <= max_sym_limit
+    nb = zstd_log2_u32(rem.to_u32) + 1
+    thresh = 1.to_u32 << (nb - 1)
+    max_s = (2 * thresh - 1) - rem.to_u32
+
+    avail = total_bits - bit_pos
+    if avail < (nb - 1).to_usize
+      return -1
+    end
+    # Read up to 16 bits starting at bit_pos
+    bp_byte = bit_pos >> 3
+    bp_sh = (bit_pos & 7).to_u32
+    raw32: U32 = src[bp_byte].to_u32
+    if bp_byte + 1 < src_len
+      raw32 = raw32 | (src[bp_byte + 1].to_u32 << 8)
+    end
+    if bp_byte + 2 < src_len
+      raw32 = raw32 | (src[bp_byte + 2].to_u32 << 16)
+    end
+    val_full = (raw32 >> bp_sh) & ((1.to_u32 << nb) - 1)
+    small = val_full & (thresh - 1)
+    val: U32 = 0
+    if small < max_s
+      val = small
+      bit_pos += (nb - 1).to_usize
+    else
+      if avail < nb.to_usize
+        return -1
+      end
+      val = val_full
+      if val >= thresh
+        val -= max_s
+      end
+      bit_pos += nb.to_usize
+    end
+
+    prob = val.to_i32 - 1
+    if prob == -1
+      norm[sym] = -1
+      rem -= 1
+    else
+      if prob > rem - 1
+        return -1
+      end
+      norm[sym] = prob.to_i16
+      rem -= prob
+    end
+    sym += 1
+
+    if prob == 0
+      while true
+        if bit_pos + 2 > total_bits
+          return -1
+        end
+        rb_byte = bit_pos >> 3
+        rb_sh = (bit_pos & 7).to_u32
+        r2: U32 = src[rb_byte].to_u32
+        if rb_byte + 1 < src_len
+          r2 = r2 | (src[rb_byte + 1].to_u32 << 8)
+        end
+        rep = ((r2 >> rb_sh) & 3).to_usize
+        bit_pos += 2
+        if sym + rep > max_sym_limit + 1
+          return -1
+        end
+        sym += rep
+        if rep != 3
+          break
+        end
+      end
+    end
+  end
+
+  if rem != 1
+    return -1
+  end
+  if sym == 0
+    return -1
+  end
+
+  out_max_sym.* = sym - 1
+  out_tlog.* = tlog
+  ((bit_pos + 7) / 8).to_i64
+end
+
+# Huffman decode table up to max_bits = 11 (2048 entries).
+struct ZstdHufDTable
+  max_bits: U32
+  valid: Bool
+  syms: StaticArray[U8, 2048]
+  nbs: StaticArray[U8, 2048]
+end
+
+@[nogc]
+def decode_fse_weights(src: Ptr[U8], fse_len: Usize, weights: Ptr[U8], out_cnt: Ptr[Usize]) -> Bool
+  if fse_len < 2
+    return false
+  end
+  norm = StaticArray[I16, 256].zero()
+  max_sym: Usize = 0
+  tlog: U32 = 0
+  hdr_used = read_fse_ncount(src, fse_len, 12, 6, &norm[0], &max_sym, &tlog)
+  if hdr_used < 0
+    return false
+  end
+  stream_off = hdr_used.to_usize
+  if stream_off >= fse_len
+    return false
+  end
+
+  dtbl = ZstdFseDTable.zero()
+  if !fse_build_dtable(&norm[0], max_sym, tlog, &dtbl)
+    return false
+  end
+
+  br = ZstdBitReader.zero()
+  if !br_init(src.offset(stream_off.to_isize), fse_len - stream_off, &br)
+    return false
+  end
+
+  s1_v = br_read_bits(&br, tlog)
+  s2_v = br_read_bits(&br, tlog)
+  if s1_v < 0 or s2_v < 0
+    return false
+  end
+  s1 = s1_v.to_usize
+  s2 = s2_v.to_usize
+
+  n: Usize = 0
+  while true
+    if n >= 256
+      return false
+    end
+    e1 = dtbl.entries[s1]
+    weights[n] = (e1 & 0xFF).to_u8
+    n += 1
+    nb1 = (e1 >> 8) & 0xFF
+    b1 = br_read_bits(&br, nb1)
+    if b1 < 0
+      if !br_is_done(&br) or n >= 256
+        return false
+      end
+      weights[n] = (dtbl.entries[s2] & 0xFF).to_u8
+      n += 1
+      break
+    end
+    s1 = ((e1 >> 16) + b1.to_u32).to_usize
+
+    if n >= 256
+      return false
+    end
+    e2 = dtbl.entries[s2]
+    weights[n] = (e2 & 0xFF).to_u8
+    n += 1
+    nb2 = (e2 >> 8) & 0xFF
+    b2 = br_read_bits(&br, nb2)
+    if b2 < 0
+      if !br_is_done(&br) or n >= 256
+        return false
+      end
+      weights[n] = (dtbl.entries[s1] & 0xFF).to_u8
+      n += 1
+      break
+    end
+    s2 = ((e2 >> 16) + b2.to_u32).to_usize
+  end
+
+  out_cnt.* = n
+  true
+end
+
+@[nogc]
+def read_huf_dtable(src: Ptr[U8], src_len: Usize, tbl: Ptr[ZstdHufDTable]) -> I64
+  if src_len < 1
+    return -1
+  end
+  hb = src[0]
+  weights = StaticArray[U8, 256].zero()
+  nw: Usize = 0
+  ip: Usize = 1
+
+  if hb < 128
+    fse_sz = hb.to_usize
+    if fse_sz == 0 or ip + fse_sz > src_len
+      return -1
+    end
+    if !decode_fse_weights(src.offset(ip.to_isize), fse_sz, &weights[0], &nw)
+      return -1
+    end
+    ip += fse_sz
+  else
+    nw = (hb - 127).to_usize
+    bytes_need = (nw + 1) / 2
+    if ip + bytes_need > src_len
+      return -1
+    end
+    wi: Usize = 0
+    while wi < nw
+      b = src[ip + wi / 2]
+      if (wi & 1) == 0
+        weights[wi] = b >> 4
+      else
+        weights[wi] = b & 0x0F
+      end
+      wi += 1
+    end
+    ip += bytes_need
+  end
+
+  if nw == 0 or nw >= 256
+    return -1
+  end
+
+  wsum: U32 = 0
+  i: Usize = 0
+  while i < nw
+    w = weights[i].to_u32
+    if w > zstd_max_huf_bits
+      return -1
+    end
+    if w > 0
+      wsum += 1.to_u32 << (w - 1)
+    end
+    i += 1
+  end
+
+  if wsum == 0 or wsum >= 2048
+    return -1
+  end
+  max_bits = zstd_log2_u32(wsum) + 1
+  if max_bits > zstd_max_huf_bits
+    return -1
+  end
+  total_slots = 1.to_u32 << max_bits
+  rem = total_slots - wsum
+  if rem == 0 or (rem & (rem - 1)) != 0
+    return -1
+  end
+  last_w = zstd_log2_u32(rem) + 1
+  if last_w > zstd_max_huf_bits
+    return -1
+  end
+  weights[nw] = last_w.to_u8
+  total_syms = nw + 1
+
+  rank_cnt = StaticArray[U32, 16].zero()
+  i = 0
+  while i < total_syms
+    w = weights[i].to_usize
+    if w > 0
+      rank_cnt[w] = rank_cnt[w] + 1
+    end
+    i += 1
+  end
+
+  tbl_start = StaticArray[Usize, 16].zero()
+  cur: Usize = 0
+  w_i: Usize = 1
+  while w_i <= max_bits.to_usize
+    tbl_start[w_i] = cur
+    cur += rank_cnt[w_i].to_usize << (w_i - 1)
+    w_i += 1
+  end
+  if cur != total_slots.to_usize
+    return -1
+  end
+
+  i = 0
+  while i < total_syms
+    w = weights[i].to_usize
+    if w > 0
+      span = 1.to_usize << (w - 1)
+      nb = (max_bits + 1 - w.to_u32).to_u8
+      st = tbl_start[w]
+      j: Usize = 0
+      while j < span
+        tbl.*.syms[st + j] = i.to_u8
+        tbl.*.nbs[st + j] = nb
+        j += 1
+      end
+      tbl_start[w] = st + span
+    end
+    i += 1
+  end
+
+  tbl.*.max_bits = max_bits
+  tbl.*.valid = true
+  ip.to_i64
+end
+
+@[nogc]
+def huf_decode_1stream(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], out_len: Usize, tbl: Ptr[ZstdHufDTable]) -> Bool
+  if out_len == 0
+    return src_len == 0
+  end
+  br = ZstdBitReader.zero()
+  if !br_init(src, src_len, &br)
+    return false
+  end
+  mb = tbl.*.max_bits
+  i: Usize = 0
+  while i < out_len
+    idx = br_peek_huf(&br, mb)
+    dst[i] = tbl.*.syms[idx]
+    nb = tbl.*.nbs[idx].to_u32
+    if !br_consume(&br, nb)
+      return false
+    end
+    i += 1
+  end
+  br_is_done(&br)
+end
+
+@[nogc]
+def huf_decode_4stream(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], out_len: Usize, tbl: Ptr[ZstdHufDTable]) -> Bool
+  if src_len < 6
+    return false
+  end
+  s1_sz = zstd_get_u16_le(src, 0).to_usize
+  s2_sz = zstd_get_u16_le(src, 2).to_usize
+  s3_sz = zstd_get_u16_le(src, 4).to_usize
+  if 6 + s1_sz + s2_sz + s3_sz > src_len
+    return false
+  end
+  s4_sz = src_len - (6 + s1_sz + s2_sz + s3_sz)
+
+  seg = (out_len + 3) / 4
+  if seg * 3 > out_len
+    return false
+  end
+  seg4 = out_len - seg * 3
+
+  p1 = src.offset(6)
+  p2 = p1.offset(s1_sz.to_isize)
+  p3 = p2.offset(s2_sz.to_isize)
+  p4 = p3.offset(s3_sz.to_isize)
+
+  if !huf_decode_1stream(p1, s1_sz, dst, seg, tbl)
+    return false
+  end
+  if !huf_decode_1stream(p2, s2_sz, dst.offset(seg.to_isize), seg, tbl)
+    return false
+  end
+  if !huf_decode_1stream(p3, s3_sz, dst.offset((seg * 2).to_isize), seg, tbl)
+    return false
+  end
+  huf_decode_1stream(p4, s4_sz, dst.offset((seg * 3).to_isize), seg4, tbl)
+end
+
+struct ZstdFrameState
+  huf_tbl: ZstdHufDTable
+  ll_tbl: ZstdFseDTable
+  of_tbl: ZstdFseDTable
+  ml_tbl: ZstdFseDTable
+  rep0: Usize
+  rep1: Usize
+  rep2: Usize
+end
+
+@[nogc]
+def load_predefined_ll(tbl: Ptr[ZstdFseDTable]) -> Bool
+  norm = StaticArray[I16, 256].zero()
+  i: Usize = 0
+  while i < 36
+    norm[i] = zstd_ll_default_dist[i]
+    i += 1
+  end
+  fse_build_dtable(&norm[0], 35, 6, tbl)
+end
+
+@[nogc]
+def load_predefined_of(tbl: Ptr[ZstdFseDTable]) -> Bool
+  norm = StaticArray[I16, 256].zero()
+  i: Usize = 0
+  while i < 29
+    norm[i] = zstd_of_default_dist[i]
+    i += 1
+  end
+  fse_build_dtable(&norm[0], 28, 5, tbl)
+end
+
+@[nogc]
+def load_predefined_ml(tbl: Ptr[ZstdFseDTable]) -> Bool
+  norm = StaticArray[I16, 256].zero()
+  i: Usize = 0
+  while i < 53
+    norm[i] = zstd_ml_default_dist[i]
+    i += 1
+  end
+  fse_build_dtable(&norm[0], 52, 6, tbl)
+end
+
+@[nogc]
+def decode_seq_table(
+    src: Ptr[U8],
+    src_len: Usize,
+    ip_ptr: Ptr[Usize],
+    mode: U32,
+    which: I32, # 0=LL, 1=OF, 2=ML
+    tbl: Ptr[ZstdFseDTable]
+  ) -> Bool
+  ip = ip_ptr.*
+  max_sym: Usize = 35
+  max_log: U32 = 9
+  if which == 1
+    max_sym = 31
+    max_log = 8
+  elsif which == 2
+    max_sym = 52
+    max_log = 9
+  end
+
+  if mode == 0
+    if which == 0
+      return load_predefined_ll(tbl)
+    elsif which == 1
+      return load_predefined_of(tbl)
+    else
+      return load_predefined_ml(tbl)
+    end
+  elsif mode == 1
+    if ip >= src_len
+      return false
+    end
+    sym = src[ip]
+    ip_ptr.* = ip + 1
+    if sym.to_usize > max_sym
+      return false
+    end
+    fse_set_rle_dtable(sym, tbl)
+    return true
+  elsif mode == 2
+    norm = StaticArray[I16, 256].zero()
+    got_max: Usize = 0
+    tlog: U32 = 0
+    used = read_fse_ncount(src.offset(ip.to_isize), src_len - ip, max_sym, max_log, &norm[0], &got_max, &tlog)
+    if used < 0
+      return false
+    end
+    ip_ptr.* = ip + used.to_usize
+    return fse_build_dtable(&norm[0], got_max, tlog, tbl)
+  else
+    return tbl.*.valid
+  end
+end
+
+@[nogc]
+def decode_compressed_block(
+    blk_src: Ptr[U8],
+    blk_len: Usize,
+    out_ptr: Ptr[U8],
+    out_pos_ptr: Ptr[Usize],
+    frame_start: Usize,
+    window_size: Usize,
+    block_max: Usize,
+    st: Ptr[ZstdFrameState],
+    lit_buf: Ptr[U8]
+  ) -> Bool
+  if blk_len < 2
+    return false
+  end
+
+  b0 = blk_src[0]
+  ltype = b0 & 3
+  sf = (b0 >> 2) & 3
+  ip: Usize = 0
+  lit_regen: Usize = 0
+
+  if ltype == 0 or ltype == 1
+    if (sf & 1) == 0
+      lit_regen = (b0 >> 3).to_usize
+      ip = 1
+    elsif sf == 1
+      if blk_len < 2
+        return false
+      end
+      lit_regen = ((b0.to_usize >> 4) + (blk_src[1].to_usize << 4))
+      ip = 2
+    else
+      if blk_len < 3
+        return false
+      end
+      lit_regen = ((b0.to_usize >> 4) + (blk_src[1].to_usize << 4) + (blk_src[2].to_usize << 12))
+      ip = 3
+    end
+    if lit_regen > block_max
+      return false
+    end
+    if ltype == 0
+      if ip + lit_regen > blk_len
+        return false
+      end
+      if lit_regen > 0
+        _ = zstd_memcpy(lit_buf, blk_src.offset(ip.to_isize), lit_regen)
+      end
+      ip += lit_regen
+    else
+      if ip + 1 > blk_len
+        return false
+      end
+      if lit_regen > 0
+        _ = zstd_memset(lit_buf, blk_src[ip].to_i32, lit_regen)
+      end
+      ip += 1
+    end
+  else
+    if ltype == 3 and !st.*.huf_tbl.valid
+      return false
+    end
+    lit_comp: Usize = 0
+    if sf == 0 or sf == 1
+      if blk_len < 3
+        return false
+      end
+      v24 = zstd_get_u24_le(blk_src, 0)
+      lit_regen = ((v24 >> 4) & 0x3FF).to_usize
+      lit_comp = ((v24 >> 14) & 0x3FF).to_usize
+      ip = 3
+    elsif sf == 2
+      if blk_len < 4
+        return false
+      end
+      v32 = zstd_get_u32_le(blk_src, 0)
+      lit_regen = ((v32 >> 4) & 0x3FFF).to_usize
+      lit_comp = ((v32 >> 18) & 0x3FFF).to_usize
+      ip = 4
+    else
+      if blk_len < 5
+        return false
+      end
+      v32 = zstd_get_u32_le(blk_src, 0)
+      b4 = blk_src[4].to_u32
+      lit_regen = ((v32 >> 4) & 0x3FFFF).to_usize
+      lit_comp = (((v32 >> 22) | (b4 << 10)) & 0x3FFFF).to_usize
+      ip = 5
+    end
+    if lit_regen > block_max or lit_comp == 0 or ip + lit_comp > blk_len
+      return false
+    end
+    comp_end = ip + lit_comp
+    if ltype == 2
+      hused = read_huf_dtable(blk_src.offset(ip.to_isize), comp_end - ip, &st.*.huf_tbl)
+      if hused < 0
+        return false
+      end
+      ip += hused.to_usize
+    end
+    if sf == 0
+      if !huf_decode_1stream(blk_src.offset(ip.to_isize), comp_end - ip, lit_buf, lit_regen, &st.*.huf_tbl)
+        return false
+      end
+    else
+      if !huf_decode_4stream(blk_src.offset(ip.to_isize), comp_end - ip, lit_buf, lit_regen, &st.*.huf_tbl)
+        return false
+      end
+    end
+    ip = comp_end
+  end
+
+  if ip >= blk_len
+    return false
+  end
+  sb0 = blk_src[ip]
+  ip += 1
+  num_seqs: Usize = 0
+  if sb0 == 0
+    num_seqs = 0
+  elsif sb0 < 128
+    num_seqs = sb0.to_usize
+  elsif sb0 < 255
+    if ip >= blk_len
+      return false
+    end
+    num_seqs = ((sb0.to_usize - 128) << 8) + blk_src[ip].to_usize
+    ip += 1
+  else
+    if ip + 2 > blk_len
+      return false
+    end
+    num_seqs = zstd_get_u16_le(blk_src, ip).to_usize + 0x7F00
+    ip += 2
+  end
+
+  out_pos = out_pos_ptr.*
+  if num_seqs == 0
+    if ip != blk_len
+      return false
+    end
+    if lit_regen > 0
+      _ = zstd_memcpy(out_ptr.offset(out_pos.to_isize), lit_buf, lit_regen)
+      out_pos += lit_regen
+    end
+    out_pos_ptr.* = out_pos
+    return true
+  end
+
+  if ip >= blk_len
+    return false
+  end
+  modes = blk_src[ip]
+  ip += 1
+  if (modes & 0x03) != 0
+    return false
+  end
+  ll_mode = (modes >> 6) & 3
+  of_mode = (modes >> 4) & 3
+  ml_mode = (modes >> 2) & 3
+
+  if !decode_seq_table(blk_src, blk_len, &ip, ll_mode.to_u32, 0, &st.*.ll_tbl)
+    return false
+  end
+  if !decode_seq_table(blk_src, blk_len, &ip, of_mode.to_u32, 1, &st.*.of_tbl)
+    return false
+  end
+  if !decode_seq_table(blk_src, blk_len, &ip, ml_mode.to_u32, 2, &st.*.ml_tbl)
+    return false
+  end
+
+  if ip >= blk_len
+    return false
+  end
+  br = ZstdBitReader.zero()
+  if !br_init(blk_src.offset(ip.to_isize), blk_len - ip, &br)
+    return false
+  end
+
+  ll_s_v = br_read_bits(&br, st.*.ll_tbl.tlog)
+  of_s_v = br_read_bits(&br, st.*.of_tbl.tlog)
+  ml_s_v = br_read_bits(&br, st.*.ml_tbl.tlog)
+  if ll_s_v < 0 or of_s_v < 0 or ml_s_v < 0
+    return false
+  end
+  ll_s = ll_s_v.to_usize
+  of_s = of_s_v.to_usize
+  ml_s = ml_s_v.to_usize
+
+  lit_pos: Usize = 0
+  blk_out: Usize = 0
+  r0 = st.*.rep0
+  r1 = st.*.rep1
+  r2 = st.*.rep2
+
+  si: Usize = 0
+  while si < num_seqs
+    ll_e = st.*.ll_tbl.entries[ll_s]
+    of_e = st.*.of_tbl.entries[of_s]
+    ml_e = st.*.ml_tbl.entries[ml_s]
+
+    ll_code = (ll_e & 0xFF).to_usize
+    of_code = (of_e & 0xFF).to_u32
+    ml_code = (ml_e & 0xFF).to_usize
+    if ll_code > 35 or of_code > 31 or ml_code > 52
+      return false
+    end
+
+    # Extra bits in exact RFC 8878 order: Offset, Match_Length, Literals_Length.
+    of_ex = br_read_bits(&br, of_code)
+    if of_ex < 0
+      return false
+    end
+    off_val = (1.to_u64 << of_code) + of_ex.to_u64
+
+    ml_nb = zstd_ml_extra[ml_code].to_u32
+    ml_ex = br_read_bits(&br, ml_nb)
+    if ml_ex < 0
+      return false
+    end
+    match_len = zstd_ml_base[ml_code].to_usize + ml_ex.to_usize
+
+    ll_nb = zstd_ll_extra[ll_code].to_u32
+    ll_ex = br_read_bits(&br, ll_nb)
+    if ll_ex < 0
+      return false
+    end
+    lit_len = zstd_ll_base[ll_code].to_usize + ll_ex.to_usize
+
+    if si + 1 < num_seqs
+      ll_u = br_read_bits(&br, (ll_e >> 8) & 0xFF)
+      ml_u = br_read_bits(&br, (ml_e >> 8) & 0xFF)
+      of_u = br_read_bits(&br, (of_e >> 8) & 0xFF)
+      if ll_u < 0 or ml_u < 0 or of_u < 0
+        return false
+      end
+      ll_s = ((ll_e >> 16) + ll_u.to_u32).to_usize
+      ml_s = ((ml_e >> 16) + ml_u.to_u32).to_usize
+      of_s = ((of_e >> 16) + of_u.to_u32).to_usize
+    end
+
+    actual_off: Usize = 0
+    if off_val > 3
+      actual_off = (off_val - 3).to_usize
+      r2 = r1
+      r1 = r0
+      r0 = actual_off
+    else
+      if lit_len > 0
+        if off_val == 1
+          actual_off = r0
+        elsif off_val == 2
+          actual_off = r1
+          r1 = r0
+          r0 = actual_off
+        else
+          actual_off = r2
+          r2 = r1
+          r1 = r0
+          r0 = actual_off
+        end
+      else
+        if off_val == 1
+          actual_off = r1
+          r1 = r0
+          r0 = actual_off
+        elsif off_val == 2
+          actual_off = r2
+          r2 = r1
+          r1 = r0
+          r0 = actual_off
+        else
+          if r0 <= 1
+            return false
+          end
+          actual_off = r0 - 1
+          r2 = r1
+          r1 = r0
+          r0 = actual_off
+        end
+      end
+    end
+
+    if lit_len > lit_regen - lit_pos or lit_len > block_max - blk_out
+      return false
+    end
+    if lit_len > 0
+      _ = zstd_memcpy(out_ptr.offset(out_pos.to_isize), lit_buf.offset(lit_pos.to_isize), lit_len)
+      lit_pos += lit_len
+      out_pos += lit_len
+      blk_out += lit_len
+    end
+
+    avail = out_pos - frame_start
+    if actual_off == 0 or actual_off > avail or actual_off > window_size
+      return false
+    end
+    if match_len > block_max - blk_out
+      return false
+    end
+
+    mpos = out_pos - actual_off
+    if actual_off >= match_len
+      _ = zstd_memcpy(out_ptr.offset(out_pos.to_isize), out_ptr.offset(mpos.to_isize), match_len)
+    else
+      k: Usize = 0
+      while k < match_len
+        out_ptr[out_pos + k] = out_ptr[mpos + k]
+        k += 1
+      end
+    end
+    out_pos += match_len
+    blk_out += match_len
+    si += 1
+  end
+
+  if !br_is_done(&br)
+    return false
+  end
+
+  rem_lits = lit_regen - lit_pos
+  if rem_lits > block_max - blk_out
+    return false
+  end
+  if rem_lits > 0
+    _ = zstd_memcpy(out_ptr.offset(out_pos.to_isize), lit_buf.offset(lit_pos.to_isize), rem_lits)
+    out_pos += rem_lits
+  end
+
+  st.*.rep0 = r0
+  st.*.rep1 = r1
+  st.*.rep2 = r2
+  out_pos_ptr.* = out_pos
+  true
+end
+
+struct ZstdMeta
+  single_segment: Bool
+  content_checksum: Bool
+  has_content_size: Bool
+  has_dict_id: Bool
+  window_size: U64
+  content_size: U64
+  dict_id: U32
+  header_len: Usize
+end
+
+def parse_zstd_header_at(src: Slice[U8], start_off: Usize) -> Result[ZstdMeta, String]
+  ip = start_off
+  if ip + 5 > src.len
+    return Result[ZstdMeta, String].err("truncated zstd frame header")
+  end
+  magic = zstd_get_u32_le(src.ptr, ip)
+  if magic != zstd_frame_magic
+    return Result[ZstdMeta, String].err("invalid zstd magic")
+  end
+  ip += 4
+
+  fhd = src[ip]
+  ip += 1
+  if (fhd & 0x08) != 0
+    return Result[ZstdMeta, String].err("invalid zstd reserved bit in frame header")
+  end
+
+  fcs_flag = (fhd >> 6) & 3
+  single_seg = ((fhd >> 5) & 1) != 0
+  has_cksum = ((fhd >> 2) & 1) != 0
+  did_flag = fhd & 3
+
+  win_size: U64 = 0
+  if !single_seg
+    if ip >= src.len
+      return Result[ZstdMeta, String].err("truncated zstd window descriptor")
+    end
+    wd = src[ip]
+    ip += 1
+    exp = (wd >> 3).to_u32
+    mant = (wd & 7).to_u64
+    base = 1.to_u64 << (10 + exp)
+    win_size = base + (base >> 3) * mant
+  end
+
+  did_bytes: Usize = 0
+  if did_flag == 1
+    did_bytes = 1
+  elsif did_flag == 2
+    did_bytes = 2
+  elsif did_flag == 3
+    did_bytes = 4
+  end
+  did: U32 = 0
+  if did_bytes > 0
+    if ip + did_bytes > src.len
+      return Result[ZstdMeta, String].err("truncated zstd dictionary id")
+    end
+    if did_bytes == 1
+      did = src[ip].to_u32
+    elsif did_bytes == 2
+      did = zstd_get_u16_le(src.ptr, ip).to_u32
+    else
+      did = zstd_get_u32_le(src.ptr, ip)
+    end
+    ip += did_bytes
+  end
+
+  fcs_bytes: Usize = 0
+  if fcs_flag == 0
+    if single_seg
+      fcs_bytes = 1
+    end
+  elsif fcs_flag == 1
+    fcs_bytes = 2
+  elsif fcs_flag == 2
+    fcs_bytes = 4
+  else
+    fcs_bytes = 8
+  end
+
+  has_csz = (fcs_bytes > 0)
+  csz: U64 = 0
+  if fcs_bytes > 0
+    if ip + fcs_bytes > src.len
+      return Result[ZstdMeta, String].err("truncated zstd frame content size")
+    end
+    if fcs_bytes == 1
+      csz = src[ip].to_u64
+    elsif fcs_bytes == 2
+      csz = zstd_get_u16_le(src.ptr, ip).to_u64 + 256
+    elsif fcs_bytes == 4
+      csz = zstd_get_u32_le(src.ptr, ip).to_u64
+    else
+      csz = zstd_get_u64_le(src.ptr, ip)
+    end
+    ip += fcs_bytes
+  end
+
+  if single_seg
+    win_size = csz
+  end
+
+  Result[ZstdMeta, String].ok(
+    ZstdMeta.new(single_seg, has_cksum, has_csz, did_bytes > 0, win_size, csz, did, ip - start_off)
+  )
+end
+
+def parse_header(src: Slice[U8]) -> Result[ZstdMeta, String]
+  ip: Usize = 0
+  while ip + 4 <= src.len
+    magic = zstd_get_u32_le(src.ptr, ip)
+    if (magic & zstd_skip_magic_mask) == zstd_skip_magic_base
+      if ip + 8 > src.len
+        return Result[ZstdMeta, String].err("truncated zstd skippable frame")
+      end
+      ssz = zstd_get_u32_le(src.ptr, ip + 4).to_usize
+      ip += 8
+      if ssz > src.len - ip
+        return Result[ZstdMeta, String].err("truncated zstd skippable frame payload")
+      end
+      ip += ssz
+      next
+    end
+    return parse_zstd_header_at(src, ip)
+  end
+  Result[ZstdMeta, String].err("no zstd frame header found")
+end
+
+def zstd_ensure_out(buf_ptr: Ptr[Slice[U8]], cap_ptr: Ptr[Usize], used: Usize, needed: Usize) -> Bool
+  if needed <= cap_ptr.*
+    return true
+  end
+  new_cap = cap_ptr.*
+  if new_cap < 1024
+    new_cap = 1024
+  end
+  while new_cap < needed
+    if new_cap > 0x3FFFFFFF.to_usize
+      new_cap = needed
+      break
+    end
+    new_cap = new_cap * 2
+  end
+  if new_cap < needed
+    new_cap = needed
+  end
+  next_sl = Heap.alloc_slice[U8](new_cap)
+  old_sl = buf_ptr.*
+  if old_sl.len > 0
+    if used > 0
+      _ = zstd_memcpy(next_sl.ptr, old_sl.ptr, used)
+    end
+    Heap.free_slice(old_sl)
+  end
+  buf_ptr.* = next_sl
+  cap_ptr.* = new_cap
+  true
+end
+
+def decompress_frame(src: Slice[U8]) -> Result[DecodedBuffer, String]
+  if src.len < 4
+    return Result[DecodedBuffer, String].err("truncated zstd stream")
+  end
+
+  out_cap: Usize = 4096
+  if src.len * 4 > out_cap
+    out_cap = src.len * 4
+  end
+  if out_cap > 67108864
+    out_cap = 67108864
+  end
+  out_sl = Heap.alloc_slice[U8](out_cap)
+  out_len: Usize = 0
+
+  lit_sl = Heap.alloc_slice[U8](zstd_block_max)
+  defer Heap.free_slice(lit_sl)
+
+  ip: Usize = 0
+  saw_frame = false
+
+  while ip < src.len
+    if ip + 4 > src.len
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("trailing truncated bytes in zstd stream")
+    end
+    magic = zstd_get_u32_le(src.ptr, ip)
+    if (magic & zstd_skip_magic_mask) == zstd_skip_magic_base
+      if ip + 8 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated zstd skippable frame")
+      end
+      ssz = zstd_get_u32_le(src.ptr, ip + 4).to_usize
+      ip += 8
+      if ssz > src.len - ip
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated zstd skippable frame payload")
+      end
+      ip += ssz
+      saw_frame = true
+      next
+    end
+
+    mres = parse_zstd_header_at(src, ip)
+    meta = ZstdMeta.new(false, false, false, false, 0, 0, 0, 0)
+    match mres
+    when .err(e)
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err(e)
+    when .ok(m)
+      meta = m
+    end
+
+    if meta.has_dict_id and meta.dict_id != 0
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("zstd dictionaries are not supported")
+    end
+    if meta.window_size > zstd_window_max.to_u64
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("zstd window size exceeds 128 MiB limit")
+    end
+
+    win_size = meta.window_size.to_usize
+    blk_max = win_size
+    if blk_max > zstd_block_max
+      blk_max = zstd_block_max
+    end
+
+    ip += meta.header_len
+    frame_start = out_len
+    saw_frame = true
+
+    if meta.has_content_size and ip + 3 <= src.len
+      hint_max: Usize = 67108864
+      if src.len < 4194304
+        hint_max = src.len * 16
+      end
+      if hint_max < 65536
+        hint_max = 65536
+      end
+      pre_sz = hint_max
+      if meta.content_size < hint_max.to_u64
+        pre_sz = meta.content_size.to_usize
+      end
+      if !zstd_ensure_out(&out_sl, &out_cap, out_len, frame_start + pre_sz)
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("zstd output allocation failed")
+      end
+    end
+
+    st = ZstdFrameState.zero()
+    st.rep0 = 1
+    st.rep1 = 4
+    st.rep2 = 8
+
+    while true
+      if ip + 3 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated zstd block header")
+      end
+      bh = zstd_get_u24_le(src.ptr, ip)
+      ip += 3
+      last_blk = (bh & 1) != 0
+      btype = (bh >> 1) & 3
+      bsize = (bh >> 3).to_usize
+
+      if btype == 3
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("invalid zstd reserved block type")
+      end
+
+      if btype == 0
+        if bsize > blk_max or bsize > src.len - ip
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("invalid zstd raw block size")
+        end
+        if !zstd_ensure_out(&out_sl, &out_cap, out_len, out_len + bsize)
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("zstd output allocation failed")
+        end
+        if bsize > 0
+          _ = zstd_memcpy(out_sl.ptr.offset(out_len.to_isize), src.ptr.offset(ip.to_isize), bsize)
+          out_len += bsize
+          ip += bsize
+        end
+      elsif btype == 1
+        if bsize > blk_max or ip + 1 > src.len
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("invalid zstd RLE block size")
+        end
+        if !zstd_ensure_out(&out_sl, &out_cap, out_len, out_len + bsize)
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("zstd output allocation failed")
+        end
+        if bsize > 0
+          _ = zstd_memset(out_sl.ptr.offset(out_len.to_isize), src[ip].to_i32, bsize)
+          out_len += bsize
+        end
+        ip += 1
+      else
+        if bsize == 0 or bsize > blk_max or bsize > src.len - ip
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("invalid zstd compressed block size")
+        end
+        if !zstd_ensure_out(&out_sl, &out_cap, out_len, out_len + blk_max)
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("zstd output allocation failed")
+        end
+        if !decode_compressed_block(
+            src.ptr.offset(ip.to_isize),
+            bsize,
+            out_sl.ptr,
+            &out_len,
+            frame_start,
+            win_size,
+            blk_max,
+            &st,
+            lit_sl.ptr
+          )
+          Heap.free_slice(out_sl)
+          return Result[DecodedBuffer, String].err("corrupt zstd compressed block")
+        end
+        ip += bsize
+      end
+
+      if last_blk
+        break
+      end
+    end
+
+    frame_out_len = out_len - frame_start
+    if meta.has_content_size and frame_out_len.to_u64 != meta.content_size
+      Heap.free_slice(out_sl)
+      return Result[DecodedBuffer, String].err("zstd frame content size mismatch")
+    end
+
+    if meta.content_checksum
+      if ip + 4 > src.len
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("truncated zstd content checksum")
+      end
+      got_cc = (xxh64_ptr(out_sl.ptr.offset(frame_start.to_isize), frame_out_len, 0) & 0xFFFFFFFF).to_u32
+      exp_cc = zstd_get_u32_le(src.ptr, ip)
+      if got_cc != exp_cc
+        Heap.free_slice(out_sl)
+        return Result[DecodedBuffer, String].err("zstd content checksum mismatch")
+      end
+      ip += 4
+    end
+  end
+
+  if !saw_frame
+    Heap.free_slice(out_sl)
+    return Result[DecodedBuffer, String].err("empty zstd stream")
+  end
+
+  if out_len == 0
+    Heap.free_slice(out_sl)
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new("".slice(0, 0), 0, false))
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, out_len, true))
+end
+
+# ---------------------------------------------------------------------------
+# RFC 8878 Zstandard Encoder
+# ---------------------------------------------------------------------------
+
+struct ZstdFseCTable
+  tlog: U32
+  sym_start: StaticArray[I32, 256]
+  nb_hi: StaticArray[U8, 256]
+  split: StaticArray[U16, 256]
+  state_tbl: StaticArray[U16, 512]
+  init_state: StaticArray[U16, 256]
+end
+
+@[nogc]
+def fse_build_ctable(norm: Ptr[I16], max_sym: Usize, tlog: U32, ct: Ptr[ZstdFseCTable]) -> Bool
+  if tlog == 0
+    ct.*.tlog = 0
+    return true
+  end
+  if tlog > 9
+    return false
+  end
+  tsize: Usize = (1.to_usize << tlog)
+  mask = tsize - 1
+  high_thresh: I32 = tsize.to_i32 - 1
+
+  sym_next = StaticArray[U32, 256].zero()
+  sym_tbl = StaticArray[U8, 512].zero()
+  cumul: I32 = 0
+
+  s: Usize = 0
+  while s <= max_sym
+    p = norm[s]
+    if p == -1
+      if high_thresh < 0
+        return false
+      end
+      sym_tbl[high_thresh.to_usize] = s.to_u8
+      high_thresh -= 1
+      sym_next[s] = 1
+      ct.*.sym_start[s] = cumul - 1
+      cumul += 1
+      ct.*.nb_hi[s] = tlog.to_u8
+      ct.*.split[s] = tsize.to_u16
+    elsif p > 0
+      pu = p.to_u32
+      sym_next[s] = pu
+      ct.*.sym_start[s] = cumul - p.to_i32
+      cumul += p.to_i32
+      k = zstd_log2_u32(pu)
+      nh = (tlog - k).to_u8
+      ct.*.nb_hi[s] = nh
+      ct.*.split[s] = (pu << nh.to_u32).to_u16
+    end
+    s += 1
+  end
+
+  step = (tsize >> 1) + (tsize >> 3) + 3
+  pos: Usize = 0
+  ht_u = high_thresh.to_i64
+  s = 0
+  while s <= max_sym
+    p = norm[s]
+    if p > 0
+      cnt = p.to_i32
+      c: I32 = 0
+      while c < cnt
+        sym_tbl[pos] = s.to_u8
+        pos = (pos + step) & mask
+        while pos.to_i64 > ht_u
+          pos = (pos + step) & mask
+        end
+        c += 1
+      end
+    end
+    s += 1
+  end
+
+  if pos != 0
+    return false
+  end
+
+  x: Usize = 0
+  while x < tsize
+    si = sym_tbl[x].to_usize
+    occ = sym_next[si]
+    sym_next[si] = occ + 1
+    slot = (ct.*.sym_start[si] + occ.to_i32).to_usize
+    st_val = (tsize + x).to_u16
+    ct.*.state_tbl[slot] = st_val
+    if (norm[si] == -1 and occ == 1) or (norm[si] > 0 and occ == norm[si].to_u32)
+      ct.*.init_state[si] = st_val
+    end
+    x += 1
+  end
+  ct.*.tlog = tlog
+  true
+end
+
+@[nogc]
+def fse_init_cstate(ct: Ptr[ZstdFseCTable], sym: U8) -> U32
+  if ct.*.tlog == 0
+    return 0
+  end
+  ct.*.init_state[sym.to_usize].to_u32
+end
+
+@[nogc]
+def fse_encode_sym(ct: Ptr[ZstdFseCTable], st_ptr: Ptr[U32], sym: U8, bw: Ptr[ZstdBitWriter]) -> Bool
+  if ct.*.tlog == 0
+    return true
+  end
+  si = sym.to_usize
+  cur_s = st_ptr.*
+  nb_hi = ct.*.nb_hi[si].to_u32
+  sp = ct.*.split[si].to_u32
+  nb = nb_hi - 1
+  if cur_s >= sp
+    nb = nb_hi
+  end
+  occ = (cur_s >> nb).to_i32
+  if nb > 0
+    low = (cur_s & ((1.to_u32 << nb) - 1)).to_u64
+    if !bw_write_bits(bw, low, nb)
+      return false
+    end
+  end
+  slot = (ct.*.sym_start[si] + occ).to_usize
+  st_ptr.* = ct.*.state_tbl[slot].to_u32
+  true
+end
+
+@[nogc]
+def fse_flush_cstate(ct: Ptr[ZstdFseCTable], cur_st: U32, bw: Ptr[ZstdBitWriter]) -> Bool
+  if ct.*.tlog == 0
+    return true
+  end
+  tsize = 1.to_u32 << ct.*.tlog
+  bw_write_bits(bw, (cur_st - tsize).to_u64, ct.*.tlog)
+end
+
+@[nogc]
+def fse_normalize_counts(freqs: Ptr[U32], max_sym: Usize, total: Usize, tlog: U32, norm: Ptr[I16]) -> Bool
+  tsize: Usize = (1.to_usize << tlog)
+  distinct: Usize = 0
+  max_s: Usize = 0
+  max_f: U32 = 0
+  s: Usize = 0
+  while s <= max_sym
+    norm[s] = 0
+    f = freqs[s]
+    if f > 0
+      distinct += 1
+      if f > max_f
+        max_f = f
+        max_s = s
+      end
+    end
+    s += 1
+  end
+  if distinct < 2 or distinct > tsize
+    return false
+  end
+
+  sum_slots: Usize = 0
+  tot64 = total.to_u64
+  ts64 = tsize.to_u64
+  s = 0
+  while s <= max_sym
+    f = freqs[s]
+    if f > 0
+      q = (f.to_u64 * ts64 + (tot64 >> 1)) / tot64
+      if q == 0
+        norm[s] = -1
+        sum_slots += 1
+      else
+        if q >= ts64
+          q = ts64 - 1
+        end
+        norm[s] = q.to_i16
+        sum_slots += q.to_usize
+      end
+    end
+    s += 1
+  end
+
+  while sum_slots < tsize
+    diff = tsize - sum_slots
+    if norm[max_s] == -1
+      norm[max_s] = 1
+      if diff > 1
+        add = diff - 1
+        cur = norm[max_s].to_usize
+        room = (tsize - 1) - cur
+        if add > room
+          add = room
+        end
+        norm[max_s] = (cur + add).to_i16
+        sum_slots += add
+      end
+    else
+      cur = norm[max_s].to_usize
+      room = (tsize - 1) - cur
+      if room > 0
+        add = diff
+        if add > room
+          add = room
+        end
+        norm[max_s] = (cur + add).to_i16
+        sum_slots += add
+      else
+        k: Usize = 0
+        while k <= max_sym and sum_slots < tsize
+          if norm[k] > 0 and norm[k].to_usize < tsize - 1
+            norm[k] = norm[k] + 1
+            sum_slots += 1
+          elsif norm[k] == -1
+            norm[k] = 2
+            sum_slots += 1
+          end
+          k += 1
+        end
+      end
+    end
+  end
+
+  while sum_slots > tsize
+    best_k: Usize = 0
+    best_v: I16 = 0
+    k: Usize = 0
+    while k <= max_sym
+      if norm[k] > best_v
+        best_v = norm[k]
+        best_k = k
+      end
+      k += 1
+    end
+    if best_v <= 1
+      return false
+    end
+    norm[best_k] = best_v - 1
+    sum_slots -= 1
+  end
+
+  true
+end
+
+@[nogc]
+def write_fse_ncount(norm: Ptr[I16], max_sym: Usize, tlog: U32, dst: Ptr[U8], dst_cap: Usize) -> I64
+  bw = ZstdBitWriter.zero()
+  bw_init(dst, dst_cap, &bw)
+  if !bw_write_bits(&bw, (tlog - 5).to_u64, 4)
+    return -1
+  end
+
+  tsize = 1.to_i32 << tlog
+  rem: I32 = tsize + 1
+  sym: Usize = 0
+
+  while rem > 1 and sym <= max_sym
+    p = norm[sym].to_i32
+    val = (p + 1).to_u32
+    nb = zstd_log2_u32(rem.to_u32) + 1
+    thresh = 1.to_u32 << (nb - 1)
+    max_s = (2 * thresh - 1) - rem.to_u32
+
+    if val < max_s
+      if !bw_write_bits(&bw, val.to_u64, nb - 1)
+        return -1
+      end
+    elsif val < thresh
+      if !bw_write_bits(&bw, val.to_u64, nb)
+        return -1
+      end
+    else
+      if !bw_write_bits(&bw, (val + max_s).to_u64, nb)
+        return -1
+      end
+    end
+
+    if p == -1
+      rem -= 1
+    else
+      rem -= p
+    end
+    sym += 1
+
+    if p == 0
+      zcnt: Usize = 0
+      while sym + zcnt <= max_sym and norm[sym + zcnt] == 0
+        zcnt += 1
+      end
+      sym += zcnt
+      while zcnt >= 3
+        if !bw_write_bits(&bw, 3, 2)
+          return -1
+        end
+        zcnt -= 3
+      end
+      if !bw_write_bits(&bw, zcnt.to_u64, 2)
+        return -1
+      end
+    end
+  end
+
+  if rem != 1
+    return -1
+  end
+  bw_flush_byte_align(&bw)
+end
+
+@[nogc]
+def encode_fse_weights(weights: Ptr[U8], nw: Usize, dst: Ptr[U8], dst_cap: Usize) -> I64
+  if nw < 4
+    return -1
+  end
+  freqs = StaticArray[U32, 16].zero()
+  distinct: Usize = 0
+  max_sym: Usize = 0
+  i: Usize = 0
+  while i < nw
+    w = weights[i].to_usize
+    if freqs[w] == 0
+      distinct += 1
+    end
+    freqs[w] = freqs[w] + 1
+    if w > max_sym
+      max_sym = w
+    end
+    i += 1
+  end
+  if distinct < 2
+    return -1
+  end
+
+  tlog: U32 = 5
+  if nw >= 64
+    tlog = 6
+  end
+  norm = StaticArray[I16, 256].zero()
+  if !fse_normalize_counts(&freqs[0], max_sym, nw, tlog, &norm[0])
+    return -1
+  end
+
+  ct = ZstdFseCTable.zero()
+  if !fse_build_ctable(&norm[0], max_sym, tlog, &ct)
+    return -1
+  end
+
+  hdr_len = write_fse_ncount(&norm[0], max_sym, tlog, dst, dst_cap)
+  if hdr_len < 0
+    return -1
+  end
+  op = hdr_len.to_usize
+  if op >= dst_cap
+    return -1
+  end
+
+  bw = ZstdBitWriter.zero()
+  bw_init(dst.offset(op.to_isize), dst_cap - op, &bw)
+
+  # 2-stream interleaved FSE encoded in reverse order from nw-1 down to 0
+  s1: U32 = 0
+  s2: U32 = 0
+  idx = nw
+  if (nw & 1) != 0
+    idx -= 1
+    s1 = fse_init_cstate(&ct, weights[idx])
+    idx -= 1
+    s2 = fse_init_cstate(&ct, weights[idx])
+    if !fse_encode_sym(&ct, &s1, weights[idx - 1], &bw)
+      return -1
+    end
+    idx -= 1
+    while idx > 0
+      if !fse_encode_sym(&ct, &s2, weights[idx - 1], &bw)
+        return -1
+      end
+      if !fse_encode_sym(&ct, &s1, weights[idx - 2], &bw)
+        return -1
+      end
+      idx -= 2
+    end
+  else
+    idx -= 1
+    s2 = fse_init_cstate(&ct, weights[idx])
+    idx -= 1
+    s1 = fse_init_cstate(&ct, weights[idx])
+    while idx > 0
+      if !fse_encode_sym(&ct, &s2, weights[idx - 1], &bw)
+        return -1
+      end
+      if !fse_encode_sym(&ct, &s1, weights[idx - 2], &bw)
+        return -1
+      end
+      idx -= 2
+    end
+  end
+
+  if !fse_flush_cstate(&ct, s2, &bw)
+    return -1
+  end
+  if !fse_flush_cstate(&ct, s1, &bw)
+    return -1
+  end
+  slen = bw_close_with_sentinel(&bw)
+  if slen < 0
+    return -1
+  end
+  (op + slen.to_usize).to_i64
+end
+
+@[nogc]
+def build_huf_lengths_once(freqs: Ptr[U32], clen: Ptr[U8]) -> U32
+  # 512 nodes: 0..255 leaves, 256..510 internal
+  node_freq = StaticArray[U64, 512].zero()
+  parent = StaticArray[I16, 512].zero()
+  active = StaticArray[U16, 256].zero()
+  n_act: Usize = 0
+
+  i: Usize = 0
+  while i < 512
+    parent[i] = -1
+    i += 1
+  end
+  i = 0
+  while i < 256
+    clen[i] = 0
+    if freqs[i] > 0
+      node_freq[i] = freqs[i].to_u64
+      active[n_act] = i.to_u16
+      n_act += 1
+    end
+    i += 1
+  end
+  if n_act < 2
+    return 0
+  end
+
+  next_node: Usize = 256
+  rem_n = n_act
+  while rem_n > 1
+    # Find two smallest active nodes
+    m1_idx: Usize = 0
+    m2_idx: Usize = 1
+    if node_freq[active[1].to_usize] < node_freq[active[0].to_usize]
+      m1_idx = 1
+      m2_idx = 0
+    end
+    k: Usize = 2
+    while k < rem_n
+      f = node_freq[active[k].to_usize]
+      if f < node_freq[active[m1_idx].to_usize]
+        m2_idx = m1_idx
+        m1_idx = k
+      elsif f < node_freq[active[m2_idx].to_usize]
+        m2_idx = k
+      end
+      k += 1
+    end
+
+    a = active[m1_idx].to_usize
+    b = active[m2_idx].to_usize
+    node_freq[next_node] = node_freq[a] + node_freq[b]
+    parent[a] = next_node.to_i16
+    parent[b] = next_node.to_i16
+
+    # Replace m1/m2 with next_node and shrink active array
+    if m1_idx > m2_idx
+      tmp = m1_idx
+      m1_idx = m2_idx
+      m2_idx = tmp
+    end
+    active[m1_idx] = next_node.to_u16
+    active[m2_idx] = active[rem_n - 1]
+    rem_n -= 1
+    next_node += 1
+  end
+
+  max_d: U32 = 0
+  i = 0
+  while i < 256
+    if freqs[i] > 0
+      d: U32 = 0
+      cur = i.to_i32
+      while parent[cur.to_usize] >= 0
+        d += 1
+        cur = parent[cur.to_usize].to_i32
+      end
+      clen[i] = d.to_u8
+      if d > max_d
+        max_d = d
+      end
+    end
+    i += 1
+  end
+  max_d
+end
+
+@[nogc]
+def huf_build_codes(
+    src: Ptr[U8],
+    n: Usize,
+    codes: Ptr[U16],
+    nbs: Ptr[U8],
+    weights: Ptr[U8],
+    out_last_sym: Ptr[Usize],
+    out_max_bits: Ptr[U32]
+  ) -> Bool
+  freqs = StaticArray[U32, 256].zero()
+  distinct: Usize = 0
+  last_sym: Usize = 0
+  i: Usize = 0
+  while i < n
+    b = src[i].to_usize
+    if freqs[b] == 0
+      distinct += 1
+    end
+    freqs[b] = freqs[b] + 1
+    if b > last_sym
+      last_sym = b
+    end
+    i += 1
+  end
+  if distinct < 2
+    return false
+  end
+
+  clen = StaticArray[U8, 256].zero()
+  adj_freqs = StaticArray[U32, 256].zero()
+  floor_val: U32 = 1
+  max_d: U32 = 0
+
+  while true
+    i = 0
+    while i < 256
+      if freqs[i] > 0
+        f = freqs[i]
+        if f < floor_val
+          f = floor_val
+        end
+        adj_freqs[i] = f
+      else
+        adj_freqs[i] = 0
+      end
+      i += 1
+    end
+    max_d = build_huf_lengths_once(&adj_freqs[0], &clen[0])
+    if max_d > 0 and max_d <= zstd_max_huf_bits
+      break
+    end
+    if floor_val > n.to_u32
+      return false
+    end
+    floor_val = floor_val * 2
+  end
+
+  rank_cnt = StaticArray[U32, 16].zero()
+  i = 0
+  while i <= last_sym
+    if clen[i] > 0
+      w = max_d + 1 - clen[i].to_u32
+      weights[i] = w.to_u8
+      rank_cnt[w.to_usize] = rank_cnt[w.to_usize] + 1
+    else
+      weights[i] = 0
+    end
+    nbs[i] = clen[i]
+    codes[i] = 0
+    i += 1
+  end
+
+  tbl_start = StaticArray[Usize, 16].zero()
+  cur: Usize = 0
+  w_i: Usize = 1
+  while w_i <= max_d.to_usize
+    tbl_start[w_i] = cur
+    cur += rank_cnt[w_i].to_usize << (w_i - 1)
+    w_i += 1
+  end
+
+  i = 0
+  while i <= last_sym
+    w = weights[i].to_usize
+    if w > 0
+      st = tbl_start[w]
+      codes[i] = (st >> (w - 1)).to_u16
+      tbl_start[w] = st + (1.to_usize << (w - 1))
+    end
+    i += 1
+  end
+
+  out_last_sym.* = last_sym
+  out_max_bits.* = max_d
+  true
+end
+
+@[nogc]
+def huf_encode_1stream(src: Ptr[U8], len: Usize, codes: Ptr[U16], nbs: Ptr[U8], dst: Ptr[U8], dst_cap: Usize) -> I64
+  bw = ZstdBitWriter.zero()
+  bw_init(dst, dst_cap, &bw)
+  idx = len
+  while idx > 0
+    idx -= 1
+    s = src[idx].to_usize
+    if !bw_write_bits(&bw, codes[s].to_u64, nbs[s].to_u32)
+      return -1
+    end
+  end
+  bw_close_with_sentinel(&bw)
+end
+
+@[nogc]
+def huf_compress(
+    src: Ptr[U8],
+    n: Usize,
+    dst: Ptr[U8],
+    dst_cap: Usize,
+    out_4stream: Ptr[Bool]
+  ) -> I64
+  if n < 24 or dst_cap < 8
+    return -1
+  end
+  codes = StaticArray[U16, 256].zero()
+  nbs = StaticArray[U8, 256].zero()
+  weights = StaticArray[U8, 256].zero()
+  last_sym: Usize = 0
+  max_bits: U32 = 0
+  if !huf_build_codes(src, n, &codes[0], &nbs[0], &weights[0], &last_sym, &max_bits)
+    return -1
+  end
+
+  nw = last_sym # explicit weights count (0 .. last_sym - 1)
+  if nw == 0
+    return -1
+  end
+
+  op: Usize = 0
+  # Try FSE-compressed weights vs direct 4-bit weights
+  fse_buf = StaticArray[U8, 256].zero()
+  fse_rc = encode_fse_weights(&weights[0], nw, &fse_buf[0], 256)
+  direct_len = (nw + 1) / 2
+  use_fse = (nw > 128) or (fse_rc > 0 and fse_rc < 128 and fse_rc.to_usize < direct_len)
+
+  if use_fse
+    if fse_rc < 0 or fse_rc >= 128 or 1 + fse_rc.to_usize > dst_cap
+      return -1
+    end
+    dst[0] = fse_rc.to_u8
+    _ = zstd_memcpy(dst.offset(1), &fse_buf[0], fse_rc.to_usize)
+    op = 1 + fse_rc.to_usize
+  else
+    if nw > 128 or 1 + direct_len > dst_cap
+      return -1
+    end
+    dst[0] = (127 + nw).to_u8
+    op = 1
+    wi: Usize = 0
+    while wi < nw
+      hi = weights[wi]
+      lo: U8 = 0
+      if wi + 1 < nw
+        lo = weights[wi + 1]
+      end
+      dst[op + wi / 2] = (hi << 4) | (lo & 0x0F)
+      wi += 2
+    end
+    op += direct_len
+  end
+
+  use_4 = (n >= 256)
+  if !use_4
+    sl = huf_encode_1stream(src, n, &codes[0], &nbs[0], dst.offset(op.to_isize), dst_cap - op)
+    if sl < 0 or op + sl.to_usize >= n
+      return -1
+    end
+    out_4stream.* = false
+    return (op + sl.to_usize).to_i64
+  end
+
+  if op + 6 >= dst_cap
+    return -1
+  end
+  jt_off = op
+  op += 6
+  seg = (n + 3) / 4
+  seg4 = n - seg * 3
+
+  s1 = huf_encode_1stream(src, seg, &codes[0], &nbs[0], dst.offset(op.to_isize), dst_cap - op)
+  if s1 < 0 or s1 > 65535
+    return -1
+  end
+  op += s1.to_usize
+
+  s2 = huf_encode_1stream(src.offset(seg.to_isize), seg, &codes[0], &nbs[0], dst.offset(op.to_isize), dst_cap - op)
+  if s2 < 0 or s2 > 65535
+    return -1
+  end
+  op += s2.to_usize
+
+  s3 = huf_encode_1stream(src.offset((seg * 2).to_isize), seg, &codes[0], &nbs[0], dst.offset(op.to_isize), dst_cap - op)
+  if s3 < 0 or s3 > 65535
+    return -1
+  end
+  op += s3.to_usize
+
+  s4 = huf_encode_1stream(src.offset((seg * 3).to_isize), seg4, &codes[0], &nbs[0], dst.offset(op.to_isize), dst_cap - op)
+  if s4 < 0
+    return -1
+  end
+  op += s4.to_usize
+
+  if op >= n
+    return -1
+  end
+  zstd_put_u16_le(dst, jt_off, s1.to_u16)
+  zstd_put_u16_le(dst, jt_off + 2, s2.to_u16)
+  zstd_put_u16_le(dst, jt_off + 4, s3.to_u16)
+  out_4stream.* = true
+  op.to_i64
+end
+
+@[nogc]
+def zstd_ll_encode(lit_len: Usize, out_code: Ptr[U8], out_ex: Ptr[U32], out_nb: Ptr[U32]) -> Void
+  if lit_len < 16
+    out_code.* = lit_len.to_u8
+    out_ex.* = 0
+    out_nb.* = 0
+    return
+  end
+  lv = lit_len.to_u32
+  c: Usize = 35
+  while c > 16
+    if lv >= zstd_ll_base[c]
+      break
+    end
+    c -= 1
+  end
+  out_code.* = c.to_u8
+  out_ex.* = lv - zstd_ll_base[c]
+  out_nb.* = zstd_ll_extra[c].to_u32
+end
+
+@[nogc]
+def zstd_ml_encode(match_len: Usize, out_code: Ptr[U8], out_ex: Ptr[U32], out_nb: Ptr[U32]) -> Void
+  if match_len < 35
+    out_code.* = (match_len - 3).to_u8
+    out_ex.* = 0
+    out_nb.* = 0
+    return
+  end
+  mv = match_len.to_u32
+  c: Usize = 52
+  while c > 32
+    if mv >= zstd_ml_base[c]
+      break
+    end
+    c -= 1
+  end
+  out_code.* = c.to_u8
+  out_ex.* = mv - zstd_ml_base[c]
+  out_nb.* = zstd_ml_extra[c].to_u32
+end
+
+@[nogc]
+def zstd_hash4(v: U32) -> Usize
+  ((v * 2654435761.to_u32) >> (32 - zstd_hash_bits)).to_usize & zstd_hash_mask
+end
+
+@[nogc]
+def zstd_match_len(src: Ptr[U8], p1: Usize, p2: Usize, max_l: Usize) -> Usize
+  m: Usize = 0
+  while m + 4 <= max_l
+    if zstd_get_u32_le(src, p1 + m) != zstd_get_u32_le(src, p2 + m)
+      break
+    end
+    m += 4
+  end
+  while m < max_l and src[p1 + m] == src[p2 + m]
+    m += 1
+  end
+  m
+end
+
+struct ZstdEncSeqBuf
+  lit_bytes: Ptr[U8]
+  lit_len: Usize
+  lit_cap: Usize
+  ll_codes: Ptr[U8]
+  of_codes: Ptr[U8]
+  ml_codes: Ptr[U8]
+  ll_ex: Ptr[U32]
+  of_ex: Ptr[U32]
+  ml_ex: Ptr[U32]
+  ll_nb: Ptr[U8]
+  of_nb: Ptr[U8]
+  ml_nb: Ptr[U8]
+  num_seqs: Usize
+  seq_cap: Usize
+end
+
+@[nogc]
+def zstd_push_seq(
+    sb: Ptr[ZstdEncSeqBuf],
+    src: Ptr[U8],
+    lit_start: Usize,
+    l_len: Usize,
+    off_val: Usize,
+    m_len: Usize
+  ) -> Bool
+  if sb.*.lit_len + l_len > sb.*.lit_cap or sb.*.num_seqs >= sb.*.seq_cap
+    return false
+  end
+  if l_len > 0
+    _ = zstd_memcpy(sb.*.lit_bytes.offset(sb.*.lit_len.to_isize), src.offset(lit_start.to_isize), l_len)
+    sb.*.lit_len += l_len
+  end
+
+  idx = sb.*.num_seqs
+  llc: U8 = 0
+  llex: U32 = 0
+  llnb: U32 = 0
+  zstd_ll_encode(l_len, &llc, &llex, &llnb)
+
+  mlc: U8 = 0
+  mlex: U32 = 0
+  mlnb: U32 = 0
+  zstd_ml_encode(m_len, &mlc, &mlex, &mlnb)
+
+  ofc = zstd_log2_u32(off_val.to_u32)
+  ofex = (off_val.to_u64 - (1.to_u64 << ofc)).to_u32
+
+  sb.*.ll_codes[idx] = llc
+  sb.*.ll_ex[idx] = llex
+  sb.*.ll_nb[idx] = llnb.to_u8
+  sb.*.ml_codes[idx] = mlc
+  sb.*.ml_ex[idx] = mlex
+  sb.*.ml_nb[idx] = mlnb.to_u8
+  sb.*.of_codes[idx] = ofc.to_u8
+  sb.*.of_ex[idx] = ofex
+  sb.*.of_nb[idx] = ofc.to_u8
+  sb.*.num_seqs = idx + 1
+  true
+end
+
+@[nogc]
+def zstd_choose_seq_table(
+    codes: Ptr[U8],
+    num_seqs: Usize,
+    which: I32, # 0=LL, 1=OF, 2=ML
+    ct: Ptr[ZstdFseCTable],
+    hdr_buf: Ptr[U8],
+    hdr_cap: Usize,
+    out_mode: Ptr[U32],
+    out_hdr_len: Ptr[Usize]
+  ) -> Bool
+  max_sym: Usize = 35
+  max_log: U32 = 9
+  if which == 1
+    max_sym = 28
+    max_log = 8
+  elsif which == 2
+    max_sym = 52
+    max_log = 9
+  end
+
+  freqs = StaticArray[U32, 64].zero()
+  distinct: Usize = 0
+  actual_max: Usize = 0
+  first_sym = codes[0]
+  i: Usize = 0
+  while i < num_seqs
+    c = codes[i].to_usize
+    if c > max_sym
+      return false
+    end
+    if freqs[c] == 0
+      distinct += 1
+    end
+    freqs[c] = freqs[c] + 1
+    if c > actual_max
+      actual_max = c
+    end
+    i += 1
+  end
+
+  if distinct == 1
+    ct.*.tlog = 0
+    out_mode.* = 1
+    hdr_buf[0] = first_sym
+    out_hdr_len.* = 1
+    return true
+  end
+
+  if num_seqs >= 48
+    tlog: U32 = 6
+    if num_seqs >= 256
+      tlog = 7
+    end
+    if tlog > max_log
+      tlog = max_log
+    end
+    if (1.to_usize << tlog) >= distinct
+      norm = StaticArray[I16, 256].zero()
+      if fse_normalize_counts(&freqs[0], actual_max, num_seqs, tlog, &norm[0])
+        hl = write_fse_ncount(&norm[0], actual_max, tlog, hdr_buf, hdr_cap)
+        if hl > 0 and hl.to_usize * 3 < num_seqs
+          if fse_build_ctable(&norm[0], actual_max, tlog, ct)
+            out_mode.* = 2
+            out_hdr_len.* = hl.to_usize
+            return true
+          end
+        end
+      end
+    end
+  end
+
+  norm_p = StaticArray[I16, 256].zero()
+  if which == 0
+    i = 0
+    while i < 36
+      norm_p[i] = zstd_ll_default_dist[i]
+      i += 1
+    end
+    _ = fse_build_ctable(&norm_p[0], 35, 6, ct)
+  elsif which == 1
+    i = 0
+    while i < 29
+      norm_p[i] = zstd_of_default_dist[i]
+      i += 1
+    end
+    _ = fse_build_ctable(&norm_p[0], 28, 5, ct)
+  else
+    i = 0
+    while i < 53
+      norm_p[i] = zstd_ml_default_dist[i]
+      i += 1
+    end
+    _ = fse_build_ctable(&norm_p[0], 52, 6, ct)
+  end
+  out_mode.* = 0
+  out_hdr_len.* = 0
+  true
+end
+
+@[nogc]
+def zstd_write_lit_header(ltype: U32, regen: Usize, comp: Usize, sf: U32, dst: Ptr[U8], op_ptr: Ptr[Usize]) -> Void
+  op = op_ptr.*
+  if ltype == 0 or ltype == 1
+    if sf == 0
+      dst[op] = (ltype | (regen.to_u32 << 3)).to_u8
+      op += 1
+    elsif sf == 1
+      v16 = ltype | (1 << 2) | (regen.to_u32 << 4)
+      zstd_put_u16_le(dst, op, v16.to_u16)
+      op += 2
+    else
+      v24 = ltype | (3 << 2) | (regen.to_u32 << 4)
+      zstd_put_u24_le(dst, op, v24)
+      op += 3
+    end
+  else
+    if sf == 0 or sf == 1
+      v24 = ltype | (sf << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 14)
+      zstd_put_u24_le(dst, op, v24)
+      op += 3
+    elsif sf == 2
+      v32 = ltype | (2 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
+      zstd_put_u32_le(dst, op, v32)
+      op += 4
+    else
+      v32 = ltype | (3 << 2) | (regen.to_u32 << 4) | ((comp.to_u32 & 0x3FF) << 22)
+      zstd_put_u32_le(dst, op, v32)
+      dst[op + 4] = (comp >> 10).to_u8
+      op += 5
+    end
+  end
+  op_ptr.* = op
+end
+
+@[nogc]
+def zstd_all_same_byte(p: Ptr[U8], n: Usize) -> Bool
+  if n == 0
+    return false
+  end
+  b = p[0]
+  i: Usize = 1
+  while i < n
+    if p[i] != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def zstd_compress_block(
+    src: Ptr[U8],
+    blk_start: Usize,
+    blk_len: Usize,
+    level: I32,
+    head: Ptr[U32],
+    prev: Ptr[U32],
+    win_max: Usize,
+    rep0_p: Ptr[Usize],
+    rep1_p: Ptr[Usize],
+    rep2_p: Ptr[Usize],
+    sb: Ptr[ZstdEncSeqBuf],
+    dst: Ptr[U8],
+    dst_cap: Usize
+  ) -> I64
+  if blk_len < 16 or dst_cap < 16
+    return -1
+  end
+
+  sb.*.lit_len = 0
+  sb.*.num_seqs = 0
+  r0 = rep0_p.*
+  r1 = rep1_p.*
+  r2 = rep2_p.*
+
+  blk_end = blk_start + blk_len
+  lit_start = blk_start
+  ip = blk_start
+  chain_len: Usize = 8
+  if level >= 9
+    chain_len = 48
+  elsif level >= 6
+    chain_len = 24
+  elsif level >= 3
+    chain_len = 12
+  end
+
+  if level <= 2
+    miss_cnt: Usize = 0
+    while ip + 4 <= blk_end
+      ml: Usize = 0
+      off_hit: Usize = 0
+
+      if r0 > 0 and ip >= r0 and (ip - lit_start) > 0 and r0 <= win_max
+        if zstd_get_u32_le(src, ip - r0) == zstd_get_u32_le(src, ip)
+          ml = zstd_match_len(src, ip - r0, ip, blk_end - ip)
+          off_hit = r0
+        end
+      end
+
+      if ml < 6
+        h = zstd_hash4(zstd_get_u32_le(src, ip))
+        cand = head[h]
+        head[h] = ip.to_u32
+        if cand != zstd_null_pos
+          cpos = cand.to_usize
+          if cpos < ip and (ip - cpos) <= win_max and zstd_get_u32_le(src, cpos) == zstd_get_u32_le(src, ip)
+            gm = zstd_match_len(src, cpos, ip, blk_end - ip)
+            if gm > ml and gm >= 4
+              ml = gm
+              off_hit = ip - cpos
+            end
+          end
+        end
+      end
+
+      if ml >= 4
+        ll = ip - lit_start
+        ov: Usize = 0
+        if ll > 0
+          if off_hit == r0
+            ov = 1
+          elsif off_hit == r1
+            ov = 2
+            r1 = r0
+            r0 = off_hit
+          elsif off_hit == r2
+            ov = 3
+            r2 = r1
+            r1 = r0
+            r0 = off_hit
+          else
+            ov = off_hit + 3
+            r2 = r1
+            r1 = r0
+            r0 = off_hit
+          end
+        else
+          if off_hit == r1
+            ov = 1
+            r1 = r0
+            r0 = off_hit
+          elsif off_hit == r2
+            ov = 2
+            r2 = r1
+            r1 = r0
+            r0 = off_hit
+          elsif r0 > 1 and off_hit == r0 - 1
+            ov = 3
+            r2 = r1
+            r1 = r0
+            r0 = off_hit
+          else
+            ov = off_hit + 3
+            r2 = r1
+            r1 = r0
+            r0 = off_hit
+          end
+        end
+
+        if !zstd_push_seq(sb, src, lit_start, ll, ov, ml)
+          return -1
+        end
+        miss_cnt = 0
+        ip += ml
+        lit_start = ip
+        if ip >= 2 and ip + 4 <= blk_end
+          head[zstd_hash4(zstd_get_u32_le(src, ip - 2))] = (ip - 2).to_u32
+        end
+      else
+        miss_cnt += 1
+        step = 1 + (miss_cnt >> 5)
+        if step > 4
+          step = 4
+        end
+        ip += step
+      end
+    end
+  else
+    while ip + 4 <= blk_end
+      h = zstd_hash4(zstd_get_u32_le(src, ip))
+      cand = head[h]
+      prev[ip] = cand
+      head[h] = ip.to_u32
+
+      best_ml: Usize = 0
+      best_off: Usize = 0
+      best_sc: I64 = -1
+      max_l = blk_end - ip
+
+      # Check repeat offsets (3+ match)
+      ll_cur = ip - lit_start
+      if ll_cur > 0
+        if r0 > 0 and ip >= r0 and r0 <= win_max
+          m0 = zstd_match_len(src, ip - r0, ip, max_l)
+          if m0 >= 3
+            best_ml = m0
+            best_off = r0
+            best_sc = (m0 * 6 + 14).to_i64
+          end
+        end
+        if r1 > 0 and ip >= r1 and r1 <= win_max
+          m1 = zstd_match_len(src, ip - r1, ip, max_l)
+          if m1 >= 3 and (m1 * 6 + 12).to_i64 > best_sc
+            best_ml = m1
+            best_off = r1
+            best_sc = (m1 * 6 + 12).to_i64
+          end
+        end
+        if r2 > 0 and ip >= r2 and r2 <= win_max
+          m2 = zstd_match_len(src, ip - r2, ip, max_l)
+          if m2 >= 3 and (m2 * 6 + 10).to_i64 > best_sc
+            best_ml = m2
+            best_off = r2
+            best_sc = (m2 * 6 + 10).to_i64
+          end
+        end
+      end
+
+      if best_ml < 128 and best_ml < max_l
+        cur = cand
+        steps: Usize = 0
+        while cur != zstd_null_pos and steps < chain_len
+          cpos = cur.to_usize
+          if cpos >= ip or (ip - cpos) > win_max
+            break
+          end
+          off = ip - cpos
+          if best_ml < 4 or (best_ml < max_l and src[cpos + best_ml] == src[ip + best_ml])
+            ml = zstd_match_len(src, cpos, ip, max_l)
+            if ml >= 4
+              sc = (ml * 6).to_i64 - (4 + zstd_log2_u32(off.to_u32)).to_i64
+              if sc > best_sc
+                best_ml = ml
+                best_off = off
+                best_sc = sc
+                if ml >= 128 or ml >= max_l
+                  break
+                end
+              end
+            end
+          end
+          cur = prev[cpos]
+          steps += 1
+        end
+      end
+
+      if best_ml >= 3
+        # Lazy lookahead at ip + 1
+        if level >= 5 and ip + 5 <= blk_end and best_ml < 64
+          h1 = zstd_hash4(zstd_get_u32_le(src, ip + 1))
+          c1 = head[h1]
+          steps1: Usize = 0
+          next_ml: Usize = 0
+          max_l1 = blk_end - (ip + 1)
+          while c1 != zstd_null_pos and steps1 < chain_len
+            cpos1 = c1.to_usize
+            if cpos1 >= ip + 1 or (ip + 1 - cpos1) > win_max
+              break
+            end
+            if next_ml < 4 or (next_ml < max_l1 and src[cpos1 + next_ml] == src[ip + 1 + next_ml])
+              ml1 = zstd_match_len(src, cpos1, ip + 1, max_l1)
+              if ml1 > next_ml
+                next_ml = ml1
+                if ml1 >= best_ml + 2 or ml1 >= max_l1
+                  break
+                end
+              end
+            end
+            c1 = prev[cpos1]
+            steps1 += 1
+          end
+          if next_ml >= best_ml + 2
+            ip += 1
+            next
+          end
+        end
+
+        ll = ip - lit_start
+        ov: Usize = 0
+        if ll > 0
+          if best_off == r0
+            ov = 1
+          elsif best_off == r1
+            ov = 2
+            r1 = r0
+            r0 = best_off
+          elsif best_off == r2
+            ov = 3
+            r2 = r1
+            r1 = r0
+            r0 = best_off
+          else
+            ov = best_off + 3
+            r2 = r1
+            r1 = r0
+            r0 = best_off
+          end
+        else
+          if best_off == r1
+            ov = 1
+            r1 = r0
+            r0 = best_off
+          elsif best_off == r2
+            ov = 2
+            r2 = r1
+            r1 = r0
+            r0 = best_off
+          elsif r0 > 1 and best_off == r0 - 1
+            ov = 3
+            r2 = r1
+            r1 = r0
+            r0 = best_off
+          else
+            ov = best_off + 3
+            r2 = r1
+            r1 = r0
+            r0 = best_off
+          end
+        end
+
+        if !zstd_push_seq(sb, src, lit_start, ll, ov, best_ml)
+          return -1
+        end
+        end_p = ip + best_ml
+        ins = ip + 1
+        while ins < end_p and ins + 4 <= blk_end
+          hi = zstd_hash4(zstd_get_u32_le(src, ins))
+          prev[ins] = head[hi]
+          head[hi] = ins.to_u32
+          ins += 1
+        end
+        ip = end_p
+        lit_start = ip
+      else
+        ip += 1
+      end
+    end
+  end
+
+  rem = blk_end - lit_start
+  if rem > 0
+    if sb.*.lit_len + rem > sb.*.lit_cap
+      return -1
+    end
+    _ = zstd_memcpy(sb.*.lit_bytes.offset(sb.*.lit_len.to_isize), src.offset(lit_start.to_isize), rem)
+    sb.*.lit_len += rem
+  end
+
+  if sb.*.num_seqs == 0
+    # Update hash table tail anyway? Not needed if falling back to Raw/RLE
+    return -1
+  end
+
+  # 1. Encode literals section
+  op: Usize = 0
+  lit_total = sb.*.lit_len
+  if lit_total == 0
+    dst[0] = 0
+    op = 1
+  elsif lit_total >= 4 and zstd_all_same_byte(sb.*.lit_bytes, lit_total)
+    sf: U32 = 0
+    if lit_total >= 4096
+      sf = 3
+    elsif lit_total >= 32
+      sf = 1
+    end
+    zstd_write_lit_header(1, lit_total, 0, sf, dst, &op)
+    if op >= dst_cap
+      return -1
+    end
+    dst[op] = sb.*.lit_bytes[0]
+    op += 1
+  else
+    huf_sl = Heap.alloc_slice[U8](lit_total + 128)
+    defer Heap.free_slice(huf_sl)
+    use_4 = false
+    hrc = huf_compress(sb.*.lit_bytes, lit_total, huf_sl.ptr, lit_total + 128, &use_4)
+    if hrc > 0 and hrc.to_usize + 5 < lit_total
+      hc = hrc.to_usize
+      sf: U32 = 0
+      if use_4
+        sf = 1
+        if lit_total >= 16384 or hc >= 16384
+          sf = 3
+        elsif lit_total >= 1024 or hc >= 1024
+          sf = 2
+        end
+      end
+      zstd_write_lit_header(2, lit_total, hc, sf, dst, &op)
+      if op + hc > dst_cap
+        return -1
+      end
+      _ = zstd_memcpy(dst.offset(op.to_isize), huf_sl.ptr, hc)
+      op += hc
+    else
+      sf: U32 = 0
+      if lit_total >= 4096
+        sf = 3
+      elsif lit_total >= 32
+        sf = 1
+      end
+      zstd_write_lit_header(0, lit_total, 0, sf, dst, &op)
+      if op + lit_total > dst_cap
+        return -1
+      end
+      _ = zstd_memcpy(dst.offset(op.to_isize), sb.*.lit_bytes, lit_total)
+      op += lit_total
+    end
+  end
+
+  # 2. Encode sequences section
+  nseq = sb.*.num_seqs
+  if op + 4 > dst_cap
+    return -1
+  end
+  if nseq < 128
+    dst[op] = nseq.to_u8
+    op += 1
+  elsif nseq < 0x7F00
+    dst[op] = ((nseq >> 8) + 128).to_u8
+    dst[op + 1] = (nseq & 0xFF).to_u8
+    op += 2
+  else
+    dst[op] = 255
+    zstd_put_u16_le(dst, op + 1, (nseq - 0x7F00).to_u16)
+    op += 3
+  end
+
+  ll_ct = ZstdFseCTable.zero()
+  of_ct = ZstdFseCTable.zero()
+  ml_ct = ZstdFseCTable.zero()
+  ll_hdr = StaticArray[U8, 128].zero()
+  of_hdr = StaticArray[U8, 128].zero()
+  ml_hdr = StaticArray[U8, 128].zero()
+  ll_m: U32 = 0
+  of_m: U32 = 0
+  ml_m: U32 = 0
+  ll_hl: Usize = 0
+  of_hl: Usize = 0
+  ml_hl: Usize = 0
+
+  if !zstd_choose_seq_table(sb.*.ll_codes, nseq, 0, &ll_ct, &ll_hdr[0], 128, &ll_m, &ll_hl)
+    return -1
+  end
+  if !zstd_choose_seq_table(sb.*.of_codes, nseq, 1, &of_ct, &of_hdr[0], 128, &of_m, &of_hl)
+    return -1
+  end
+  if !zstd_choose_seq_table(sb.*.ml_codes, nseq, 2, &ml_ct, &ml_hdr[0], 128, &ml_m, &ml_hl)
+    return -1
+  end
+
+  if op + 1 + ll_hl + of_hl + ml_hl >= dst_cap
+    return -1
+  end
+  dst[op] = ((ll_m << 6) | (of_m << 4) | (ml_m << 2)).to_u8
+  op += 1
+  if ll_hl > 0
+    _ = zstd_memcpy(dst.offset(op.to_isize), &ll_hdr[0], ll_hl)
+    op += ll_hl
+  end
+  if of_hl > 0
+    _ = zstd_memcpy(dst.offset(op.to_isize), &of_hdr[0], of_hl)
+    op += of_hl
+  end
+  if ml_hl > 0
+    _ = zstd_memcpy(dst.offset(op.to_isize), &ml_hdr[0], ml_hl)
+    op += ml_hl
+  end
+
+  bw = ZstdBitWriter.zero()
+  bw_init(dst.offset(op.to_isize), dst_cap - op, &bw)
+
+  last = nseq - 1
+  ll_st = fse_init_cstate(&ll_ct, sb.*.ll_codes[last])
+  of_st = fse_init_cstate(&of_ct, sb.*.of_codes[last])
+  ml_st = fse_init_cstate(&ml_ct, sb.*.ml_codes[last])
+
+  if !bw_write_bits(&bw, sb.*.ll_ex[last].to_u64, sb.*.ll_nb[last].to_u32)
+    return -1
+  end
+  if !bw_write_bits(&bw, sb.*.ml_ex[last].to_u64, sb.*.ml_nb[last].to_u32)
+    return -1
+  end
+  if !bw_write_bits(&bw, sb.*.of_ex[last].to_u64, sb.*.of_nb[last].to_u32)
+    return -1
+  end
+
+  si = last
+  while si > 0
+    si -= 1
+    if !fse_encode_sym(&of_ct, &of_st, sb.*.of_codes[si], &bw)
+      return -1
+    end
+    if !fse_encode_sym(&ml_ct, &ml_st, sb.*.ml_codes[si], &bw)
+      return -1
+    end
+    if !fse_encode_sym(&ll_ct, &ll_st, sb.*.ll_codes[si], &bw)
+      return -1
+    end
+    if !bw_write_bits(&bw, sb.*.ll_ex[si].to_u64, sb.*.ll_nb[si].to_u32)
+      return -1
+    end
+    if !bw_write_bits(&bw, sb.*.ml_ex[si].to_u64, sb.*.ml_nb[si].to_u32)
+      return -1
+    end
+    if !bw_write_bits(&bw, sb.*.of_ex[si].to_u64, sb.*.of_nb[si].to_u32)
+      return -1
+    end
+  end
+
+  if !fse_flush_cstate(&ml_ct, ml_st, &bw)
+    return -1
+  end
+  if !fse_flush_cstate(&of_ct, of_st, &bw)
+    return -1
+  end
+  if !fse_flush_cstate(&ll_ct, ll_st, &bw)
+    return -1
+  end
+
+  bit_len = bw_close_with_sentinel(&bw)
+  if bit_len < 0
+    return -1
+  end
+  op += bit_len.to_usize
+  if op >= blk_len
+    return -1
+  end
+
+  rep0_p.* = r0
+  rep1_p.* = r1
+  rep2_p.* = r2
+  op.to_i64
+end
+
+def compress_frame(src: Slice[U8], level: I32 = 3, checksum: Bool = true) -> Result[DecodedBuffer, String]
+  orig_n = src.len
+  num_blocks: Usize = 1
+  if orig_n > 0
+    num_blocks = (orig_n + zstd_block_max - 1) / zstd_block_max
+  end
+  out_cap: Usize = 32 + orig_n + num_blocks * 4
+  out_sl = Heap.alloc_slice[U8](out_cap)
+  out = out_sl.ptr
+
+  # Magic
+  zstd_put_u32_le(out, 0, zstd_frame_magic)
+
+  # Frame header: use Single_Segment for <= 8 MiB, else Window_Descriptor = 2 MiB
+  use_single = (orig_n <= 8388608)
+  ck_bit: U8 = 0
+  if checksum
+    ck_bit = 0x04
+  end
+
+  op: Usize = 4
+  if use_single
+    if orig_n <= 255
+      out[op] = 0x20 | ck_bit
+      out[op + 1] = orig_n.to_u8
+      op += 2
+    elsif orig_n <= 65791
+      out[op] = 0x60 | ck_bit
+      zstd_put_u16_le(out, op + 1, (orig_n - 256).to_u16)
+      op += 3
+    else
+      out[op] = 0xA0 | ck_bit
+      zstd_put_u32_le(out, op + 1, orig_n.to_u32)
+      op += 5
+    end
+  else
+    # Window = 2 MiB (exp=11, mant=0 => 0x58), FCS = 4 or 8 bytes
+    if orig_n.to_u64 <= 0xFFFFFFFF.to_u64
+      out[op] = 0x80 | ck_bit
+      out[op + 1] = 0x58
+      zstd_put_u32_le(out, op + 2, orig_n.to_u32)
+      op += 6
+    else
+      out[op] = 0xC0 | ck_bit
+      out[op + 1] = 0x58
+      zstd_put_u64_le(out, op + 2, orig_n.to_u64)
+      op += 10
+    end
+  end
+
+  if orig_n == 0
+    # Empty frame: 1 empty raw last block
+    zstd_put_u24_le(out, op, 1)
+    op += 3
+    if checksum
+      cc0 = (xxh64_ptr(src.ptr, 0, 0) & 0xFFFFFFFF).to_u32
+      zstd_put_u32_le(out, op, cc0)
+      op += 4
+    end
+    return Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, op, true))
+  end
+
+  head_sl = Heap.alloc_slice[U32](zstd_hash_size)
+  defer Heap.free_slice(head_sl)
+  head = head_sl.ptr
+  _ = zstd_memset(head.as_ptr[U8](), -1, zstd_hash_size * 4)
+
+  prev_alloc: Usize = 1
+  if level >= 3
+    prev_alloc = orig_n
+  end
+  prev_sl = Heap.alloc_slice[U32](prev_alloc)
+  defer Heap.free_slice(prev_sl)
+
+  lit_sl = Heap.alloc_slice[U8](zstd_block_max)
+  defer Heap.free_slice(lit_sl)
+  max_seqs = zstd_block_max / 3 + 16
+  llc_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(llc_sl)
+  ofc_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(ofc_sl)
+  mlc_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(mlc_sl)
+  llex_sl = Heap.alloc_slice[U32](max_seqs)
+  defer Heap.free_slice(llex_sl)
+  ofex_sl = Heap.alloc_slice[U32](max_seqs)
+  defer Heap.free_slice(ofex_sl)
+  mlex_sl = Heap.alloc_slice[U32](max_seqs)
+  defer Heap.free_slice(mlex_sl)
+  llnb_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(llnb_sl)
+  ofnb_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(ofnb_sl)
+  mlnb_sl = Heap.alloc_slice[U8](max_seqs)
+  defer Heap.free_slice(mlnb_sl)
+
+  sb = ZstdEncSeqBuf.new(
+    lit_sl.ptr, 0, zstd_block_max,
+    llc_sl.ptr, ofc_sl.ptr, mlc_sl.ptr,
+    llex_sl.ptr, ofex_sl.ptr, mlex_sl.ptr,
+    llnb_sl.ptr, ofnb_sl.ptr, mlnb_sl.ptr,
+    0, max_seqs
+  )
+
+  rep0: Usize = 1
+  rep1: Usize = 4
+  rep2: Usize = 8
+
+  blk_start: Usize = 0
+  while blk_start < orig_n
+    blk_len = orig_n - blk_start
+    if blk_len > zstd_block_max
+      blk_len = zstd_block_max
+    end
+    is_last = (blk_start + blk_len == orig_n)
+    last_bit: U32 = 0
+    if is_last
+      last_bit = 1
+    end
+
+    blk_ptr = src.ptr.offset(blk_start.to_isize)
+    if blk_len >= 4 and zstd_all_same_byte(blk_ptr, blk_len)
+      bh = (blk_len.to_u32 << 3) | (1 << 1) | last_bit
+      zstd_put_u24_le(out, op, bh)
+      out[op + 3] = blk_ptr[0]
+      op += 4
+    else
+      saved_r0 = rep0
+      saved_r1 = rep1
+      saved_r2 = rep2
+      c_rc = zstd_compress_block(
+        src.ptr,
+        blk_start,
+        blk_len,
+        level,
+        head,
+        prev_sl.ptr,
+        zstd_enc_window_max,
+        &rep0,
+        &rep1,
+        &rep2,
+        &sb,
+        out.offset((op + 3).to_isize),
+        blk_len - 1
+      )
+      if c_rc > 0 and c_rc.to_usize < blk_len
+        clen = c_rc.to_u32
+        bh = (clen << 3) | (2 << 1) | last_bit
+        zstd_put_u24_le(out, op, bh)
+        op += 3 + clen.to_usize
+      else
+        rep0 = saved_r0
+        rep1 = saved_r1
+        rep2 = saved_r2
+        bh = (blk_len.to_u32 << 3) | last_bit
+        zstd_put_u24_le(out, op, bh)
+        _ = zstd_memcpy(out.offset((op + 3).to_isize), blk_ptr, blk_len)
+        op += 3 + blk_len
+      end
+    end
+
+    blk_start += blk_len
+  end
+
+  if checksum
+    cc = (xxh64_ptr(src.ptr, orig_n, 0) & 0xFFFFFFFF).to_u32
+    zstd_put_u32_le(out, op, cc)
+    op += 4
+  end
+
+  Result[DecodedBuffer, String].ok(DecodedBuffer.new(out_sl, op, true))
+end

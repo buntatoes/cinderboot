@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Unit tests for storage drive validation, protected mount checks, and byte formatting.
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/result"
+import "std/str" as str
+import "src/device/types" as dtype
+import "src/device/device" as device
+
+def make_usb_drive() -> Drive
+  Drive.new(
+    "sdb",
+    "/dev/sdb",
+    "Ultra Fit",
+    "SanDisk",
+    "",
+    34359738368,
+    512,
+    "USB",
+    true,
+    true,
+    false,
+    Array[String].new(),
+    Array[String].new(),
+    0
+  )
+end
+
+def test_validate_target_safety() -> Void
+  usb = make_usb_drive()
+  match dtype.validate_target(usb, false)
+  when .ok(_)
+    test.assert(true, "valid removable USB passes")
+  when .err(e)
+    test.fail("valid removable USB rejected: #{e}")
+  end
+
+  # Internal NVMe must always be rejected.
+  nvme = make_usb_drive()
+  nvme.device_path = "/dev/nvme0n1"
+  nvme.bus_type = "NVMe"
+  nvme.is_usb = false
+  nvme.removable = false
+  match dtype.validate_target(nvme, true)
+  when .ok(_)
+    test.fail("internal NVMe should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "non-removable or non-USB"), "NVMe error message")
+  end
+
+  # OS root mount must always be rejected even on USB.
+  usb_root = make_usb_drive()
+  usb_root.mount_points.push("/")
+  match dtype.validate_target(usb_root, true)
+  when .ok(_)
+    test.fail("USB root mount should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "system or OS-mounted"), "root mount error message")
+  end
+
+  # Windows C: must always be rejected.
+  win_sys = make_usb_drive()
+  win_sys.device_path = "\\\\.\\PhysicalDrive0"
+  win_sys.mount_points.push("C:")
+  match dtype.validate_target(win_sys, true)
+  when .ok(_)
+    test.fail("Windows C: should be rejected")
+  when .err(e)
+    test.assert(str.contains(e, "system or OS-mounted"), "Windows C: error message")
+  end
+
+  # Fixed USB HDD rejected by default, allowed with override.
+  fixed_usb = make_usb_drive()
+  fixed_usb.removable = false
+  match dtype.validate_target(fixed_usb, false)
+  when .ok(_)
+    test.fail("fixed USB should be rejected without override")
+  when .err(e)
+    test.assert(str.contains(e, "fixed USB disk"), "fixed USB rejected by default")
+  end
+  match dtype.validate_target(fixed_usb, true)
+  when .ok(_)
+    test.assert(true, "fixed USB allowed with override")
+  when .err(e)
+    test.fail("fixed USB should pass with override: #{e}")
+  end
+end
+
+def test_format_bytes_and_display_label() -> Void
+  test.assert_eq_str(dtype.format_bytes(512), "512 B", "512 B")
+  test.assert_eq_str(dtype.format_bytes(2048), "2.0 KiB", "2.0 KiB")
+  test.assert_eq_str(dtype.format_bytes(10485760), "10.0 MiB", "10.0 MiB")
+  test.assert_eq_str(dtype.format_bytes(34359738368), "32.00 GiB", "32.00 GiB")
+
+  usb = make_usb_drive()
+  test.assert_eq_str(usb.display_label(), "SanDisk Ultra Fit (32.00 GiB) [/dev/sdb]", "display_label format")
+  test.assert_eq_bool(device.is_windows(), false, "Linux host detected")
+end
+
+def test_read_virtual_procfs_and_sysfs() -> Void
+  if !device.is_windows()
+    mounts = device.read_proc_mounts("/proc/mounts")
+    test.assert(mounts.len > 0, "/proc/mounts returns active mount entries")
+    ostype = device.read_sys_trim("/proc/sys/kernel/ostype")
+    test.assert_eq_str(ostype, "Linux", "virtual sysctl/sysfs file reads trimmed content")
+  end
+end
+
+def test_linux_mount_symlink_matching() -> Void
+  test.assert(device.is_device_or_partition("/dev/sdb1", "/dev/sdb"), "literal partition matches base")
+  test.assert(device.is_device_or_partition("/dev/nvme0n1p2", "/dev/nvme0n1"), "literal nvme partition matches base")
+  test.assert(!device.is_device_or_partition("/dev/sdb10", "/dev/sdb1"), "partition prefix does not false-match sibling")
+
+  if !device.is_windows()
+    base = "#{fs.temp_dir()}/cb_mock_sdb"
+    part = "#{fs.temp_dir()}/cb_mock_sdb1"
+    other = "#{fs.temp_dir()}/cb_mock_sdc1"
+    link_p = "#{fs.temp_dir()}/cb_mock_by_uuid"
+    _ = fs.write_file(base, "b")
+    _ = fs.write_file(part, "p")
+    _ = fs.write_file(other, "o")
+    _ = fs.remove(link_p)
+    _ = fs.symlink(part, link_p)
+    defer fs.remove(base)
+    defer fs.remove(part)
+    defer fs.remove(other)
+    defer fs.remove(link_p)
+
+    test.assert(device.is_device_or_partition(link_p, base), "symlinked /dev/disk/by-* mount resolves to base device")
+    test.assert(!device.is_device_or_partition(other, base), "different mock device does not match base")
+  end
+end

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+# Application version metadata.
+
+@[nogc]
+def version_string() -> String
+  "0.1.1"
+end

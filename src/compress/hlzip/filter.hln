@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Reversible @[nogc] pre-filters for hlz blocks:
+#   0 = none
+#   1 = bcj_x86 (25-bit signed bijective E8/E9 relative <-> absolute transform)
+#   2 = delta1  (byte-wise difference)
+#   3 = delta4  (4-byte stride byte-plane delta, exact for all lengths)
+
+const filter_none: U8 = 0
+const filter_bcj_x86: U8 = 1
+const filter_delta1: U8 = 2
+const filter_delta4: U8 = 3
+
+extern "C" def flt_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+@[nogc]
+def load_u32_le_p(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def store_u32_le_p(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+# 25-bit signed modular BCJ transform on E8 (CALL) / E9 (JMP).
+# Bijective on arbitrary byte streams: only values with top byte 0x00 or 0xFF
+# are transformed and strictly stay in {0x00, 0xFF} after transformation.
+@[nogc]
+def bcj_x86_forward(src: Ptr[U8], n: Usize, dst: Ptr[U8]) -> Void
+  if n == 0
+    return
+  end
+  _ = flt_memcpy(dst, src, n)
+  if n < 5
+    return
+  end
+  i: Usize = 0
+  limit = n - 4
+  while i < limit
+    op = dst[i]
+    if op == 0xE8.to_u8 or op == 0xE9.to_u8
+      b4 = dst[i + 4]
+      if b4 == 0x00.to_u8 or b4 == 0xFF.to_u8
+        prev_e8 = (i >= 1 and (src[i - 1] == 0xE8.to_u8 or src[i - 1] == 0xE9.to_u8)) or (i >= 2 and (src[i - 2] == 0xE8.to_u8 or src[i - 2] == 0xE9.to_u8)) or (i >= 3 and (src[i - 3] == 0xE8.to_u8 or src[i - 3] == 0xE9.to_u8))
+        if !prev_e8
+          raw = load_u32_le_p(dst, i + 1)
+          v25 = raw & 0x01FFFFFF.to_u32
+          pos25 = i.to_u32 & 0x01FFFFFF.to_u32
+          dest25 = (v25 + pos25) & 0x01FFFFFF.to_u32
+          out_v = dest25
+          if (dest25 & 0x01000000.to_u32) != 0
+            out_v = dest25 | 0xFF000000.to_u32
+          end
+          store_u32_le_p(dst, i + 1, out_v)
+          i += 5
+          next
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def bcj_x86_inverse(buf: Ptr[U8], n: Usize) -> Void
+  if n < 5
+    return
+  end
+  i: Usize = 0
+  limit = n - 4
+  while i < limit
+    op = buf[i]
+    if op == 0xE8.to_u8 or op == 0xE9.to_u8
+      b4 = buf[i + 4]
+      if b4 == 0x00.to_u8 or b4 == 0xFF.to_u8
+        prev_e8 = (i >= 1 and (buf[i - 1] == 0xE8.to_u8 or buf[i - 1] == 0xE9.to_u8)) or (i >= 2 and (buf[i - 2] == 0xE8.to_u8 or buf[i - 2] == 0xE9.to_u8)) or (i >= 3 and (buf[i - 3] == 0xE8.to_u8 or buf[i - 3] == 0xE9.to_u8))
+        if !prev_e8
+          raw = load_u32_le_p(buf, i + 1)
+          dest25 = raw & 0x01FFFFFF.to_u32
+          pos25 = i.to_u32 & 0x01FFFFFF.to_u32
+          orig25 = (dest25 - pos25) & 0x01FFFFFF.to_u32
+          out_v = orig25
+          if (orig25 & 0x01000000.to_u32) != 0
+            out_v = orig25 | 0xFF000000.to_u32
+          end
+          store_u32_le_p(buf, i + 1, out_v)
+          i += 5
+          next
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def delta1_forward(src: Ptr[U8], n: Usize, dst: Ptr[U8]) -> Void
+  if n == 0
+    return
+  end
+  prev: U8 = 0
+  i: Usize = 0
+  while i < n
+    cur = src[i]
+    dst[i] = (cur.to_u32 - prev.to_u32).to_u8
+    prev = cur
+    i += 1
+  end
+end
+
+@[nogc]
+def delta1_inverse(buf: Ptr[U8], n: Usize) -> Void
+  if n == 0
+    return
+  end
+  prev: U8 = 0
+  i: Usize = 0
+  while i < n
+    cur = (buf[i].to_u32 + prev.to_u32).to_u8
+    buf[i] = cur
+    prev = cur
+    i += 1
+  end
+end
+
+# 4-byte lane delta filter (great for 32-bit tables, float arrays, RGBA images)
+@[nogc]
+def delta4_forward(src: Ptr[U8], n: Usize, dst: Ptr[U8]) -> Void
+  p0: U8 = 0
+  p1: U8 = 0
+  p2: U8 = 0
+  p3: U8 = 0
+  i: Usize = 0
+  while i + 4 <= n
+    b0 = src[i]
+    b1 = src[i + 1]
+    b2 = src[i + 2]
+    b3 = src[i + 3]
+    dst[i] = (b0.to_u32 - p0.to_u32).to_u8
+    dst[i + 1] = (b1.to_u32 - p1.to_u32).to_u8
+    dst[i + 2] = (b2.to_u32 - p2.to_u32).to_u8
+    dst[i + 3] = (b3.to_u32 - p3.to_u32).to_u8
+    p0 = b0
+    p1 = b1
+    p2 = b2
+    p3 = b3
+    i += 4
+  end
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def delta4_inverse(buf: Ptr[U8], n: Usize) -> Void
+  p0: U8 = 0
+  p1: U8 = 0
+  p2: U8 = 0
+  p3: U8 = 0
+  i: Usize = 0
+  while i + 4 <= n
+    b0 = (buf[i].to_u32 + p0.to_u32).to_u8
+    b1 = (buf[i + 1].to_u32 + p1.to_u32).to_u8
+    b2 = (buf[i + 2].to_u32 + p2.to_u32).to_u8
+    b3 = (buf[i + 3].to_u32 + p3.to_u32).to_u8
+    buf[i] = b0
+    buf[i + 1] = b1
+    buf[i + 2] = b2
+    buf[i + 3] = b3
+    p0 = b0
+    p1 = b1
+    p2 = b2
+    p3 = b3
+    i += 4
+  end
+end
+
+@[nogc]
+def apply_filter_forward(filter_id: U8, src: Ptr[U8], n: Usize, dst: Ptr[U8]) -> Void
+  if filter_id == filter_bcj_x86
+    bcj_x86_forward(src, n, dst)
+  elsif filter_id == filter_delta1
+    delta1_forward(src, n, dst)
+  elsif filter_id == filter_delta4
+    delta4_forward(src, n, dst)
+  else
+    if n > 0
+      _ = flt_memcpy(dst, src, n)
+    end
+  end
+end
+
+@[nogc]
+def apply_filter_inverse(filter_id: U8, buf: Ptr[U8], n: Usize) -> Bool
+  if filter_id == filter_none
+    return true
+  elsif filter_id == filter_bcj_x86
+    bcj_x86_inverse(buf, n)
+    return true
+  elsif filter_id == filter_delta1
+    delta1_inverse(buf, n)
+    return true
+  elsif filter_id == filter_delta4
+    delta4_inverse(buf, n)
+    return true
+  end
+  false
+end
+
+# Fast O(min(n, 4096)) content probe to choose whether a pre-filter helps.
+@[nogc]
+def detect_best_filter(src: Ptr[U8], n: Usize) -> U8
+  if n < 256
+    return filter_none
+  end
+
+  # Check ELF/PE executable magic or dense x86 E8/E9 call/jmp pattern
+  is_elf = (src[0] == 0x7F.to_u8 and src[1] == 'E' and src[2] == 'L' and src[3] == 'F')
+  is_pe = (src[0] == 'M' and src[1] == 'Z')
+
+  sample = n
+  if sample > 4096
+    sample = 4096
+  end
+
+  # Compare raw byte differences vs 1-byte delta and 4-byte delta, plus valid BCJ hits
+  e8_hits: Usize = 0
+  ascii_cnt: Usize = 0
+  raw_zeros: Usize = 0
+  d1_zeros: Usize = 0
+  d4_zeros: Usize = 0
+
+  i: Usize = 0
+  while i < sample
+    b = src[i]
+    if b == 0
+      raw_zeros += 1
+    end
+    if (b >= 32 and b <= 126) or b == 9 or b == 10 or b == 13
+      ascii_cnt += 1
+    end
+    if i >= 1 and b == src[i - 1]
+      d1_zeros += 1
+    end
+    if i >= 4 and b == src[i - 4]
+      d4_zeros += 1
+    end
+    if (b == 0xE8.to_u8 or b == 0xE9.to_u8) and i + 4 < sample
+      b4 = src[i + 4]
+      if b4 == 0x00.to_u8 or b4 == 0xFF.to_u8
+        e8_hits += 1
+      end
+    end
+    i += 1
+  end
+
+  # Plain text / JSON / source code works best directly with LZ+tANS
+  if ascii_cnt * 10 >= sample * 8
+    return filter_none
+  end
+
+  if is_elf or is_pe or e8_hits >= 10
+    return filter_bcj_x86
+  end
+
+  # Choose delta only when consecutive/stride-4 byte predictability beats raw significantly
+  if d4_zeros > raw_zeros + (sample / 8) and d4_zeros >= d1_zeros
+    return filter_delta4
+  end
+  if d1_zeros > raw_zeros + (sample / 6)
+    return filter_delta1
+  end
+
+  filter_none
+end

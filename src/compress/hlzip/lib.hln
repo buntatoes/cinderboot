@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# hl_zip public library API (HLZ1, LZ4, and Zstandard RFC 8878 codecs).
+
+import "std/result" as result
+import codec
+import lz4
+import zstd
+
+def default_config(level: I32 = 5, threads: I32 = 4) -> CompConfig
+  codec.default_config(level, threads)
+end
+
+def compress_bytes(src: Slice[U8], cfg: CompConfig) -> Result[DecodedBuffer, String]
+  codec.compress_bytes(src, cfg)
+end
+
+def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, String]
+  codec.decompress_bytes(src, threads)
+end
+
+def parse_header(src: Slice[U8]) -> Result[HlzMeta, String]
+  codec.parse_header(src)
+end
+
+def compress_lz4(src: Slice[U8], level: I32 = 1, checksum: Bool = true) -> Result[DecodedBuffer, String]
+  lz4.compress_frame(src, level, checksum)
+end
+
+def decompress_lz4(src: Slice[U8]) -> Result[DecodedBuffer, String]
+  lz4.decompress_frame(src)
+end
+
+def parse_lz4_header(src: Slice[U8]) -> Result[Lz4Meta, String]
+  lz4.parse_header(src)
+end
+
+def compress_zstd(src: Slice[U8], level: I32 = 3, checksum: Bool = true) -> Result[DecodedBuffer, String]
+  zstd.compress_frame(src, level, checksum)
+end
+
+def decompress_zstd(src: Slice[U8]) -> Result[DecodedBuffer, String]
+  zstd.decompress_frame(src)
+end
+
+def parse_zstd_header(src: Slice[U8]) -> Result[ZstdMeta, String]
+  zstd.parse_header(src)
+end

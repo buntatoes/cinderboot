@@ -1,0 +1,634 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# 4-way interleaved tANS (tabled Asymmetric Numeral Systems) entropy coder.
+# Pure @[nogc], L1-friendly 2048-entry table (log2 = 11), bijective for all byte inputs.
+
+const tans_log: U32 = 11
+const tans_size: Usize = 2048
+const tans_mask: Usize = 2047
+
+extern "C" def t_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def t_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+
+# Compact packed decoding entry:
+#   bits 0..7   : sym (U8)
+#   bits 8..15  : nb_bits (U8, 0..11)
+#   bits 16..31 : base_occ (U16, shifted left by nb_bits gives next_state)
+@[nogc]
+def pack_dec_entry(sym: U8, nb_bits: U8, base_occ: U16) -> U32
+  sym.to_u32 | (nb_bits.to_u32 << 8) | (base_occ.to_u32 << 16)
+end
+
+@[nogc]
+def floor_log2_u32(v: U32) -> U32
+  x = v
+  r: U32 = 0
+  while x > 1
+    x = x >> 1
+    r += 1
+  end
+  r
+end
+
+# Normalize raw symbol frequencies [0..255] to exact sum == 2048.
+# Every symbol with freq[s] > 0 is guaranteed norm[s] >= 1.
+@[nogc]
+def normalize_freqs(freqs: Ptr[U32], total: Usize, norm: Ptr[U16]) -> Usize
+  distinct: Usize = 0
+  s: Usize = 0
+  while s < 256
+    norm[s] = 0
+    if freqs[s] > 0
+      distinct += 1
+    end
+    s += 1
+  end
+
+  if distinct == 0 or distinct == 1
+    return distinct
+  end
+
+  sum_norm: U32 = 0
+  max_sym: Usize = 0
+  max_f: U32 = 0
+  tot64 = total.to_u64
+
+  s = 0
+  while s < 256
+    f = freqs[s]
+    if f > 0
+      if f > max_f
+        max_f = f
+        max_sym = s
+      end
+      q = ((f.to_u64 * 2048 + (tot64 >> 1)) / tot64).to_u32
+      if q < 1
+        q = 1
+      end
+      if q > 2047
+        q = 2047
+      end
+      norm[s] = q.to_u16
+      sum_norm += q
+    end
+    s += 1
+  end
+
+  while sum_norm < 2048
+    diff = 2048 - sum_norm
+    # Add smoothly to max_sym as long as it doesn't reach 2048
+    cur = norm[max_sym].to_u32
+    room = 2047 - cur
+    if room > 0
+      add = diff
+      if add > room
+        add = room
+      end
+      norm[max_sym] = (cur + add).to_u16
+      sum_norm += add
+    else
+      k: Usize = 0
+      while k < 256 and sum_norm < 2048
+        if norm[k] > 0 and norm[k] < 2047
+          norm[k] = norm[k] + 1
+          sum_norm += 1
+        end
+        k += 1
+      end
+    end
+  end
+
+  while sum_norm > 2048
+    diff = sum_norm - 2048
+    cur = norm[max_sym].to_u32
+    if cur > diff + 1 and diff <= cur / 2
+      norm[max_sym] = (cur - diff).to_u16
+      sum_norm = 2048
+    else
+      best_s: Usize = 0
+      best_n: U16 = 0
+      k: Usize = 0
+      while k < 256
+        if norm[k] > best_n
+          best_n = norm[k]
+          best_s = k
+        end
+        k += 1
+      end
+      if best_n <= 1
+        break
+      end
+      norm[best_s] = best_n - 1
+      sum_norm -= 1
+    end
+  end
+
+  distinct
+end
+
+# Build encoding & decoding tables from normalized frequencies norm[0..255] (sum == 2048).
+# Tables required:
+#   dec_tbl  : Ptr[U32] (len 2048) -> packed (sym, nb_bits, base_occ)
+#   sym_start: Ptr[U16] (len 256)  -> offset into state_tbl (note offset = sym_start - norm[s])
+#   nb_hi_arr: Ptr[U8]  (len 256)  -> 11 - floor_log2(norm[s])
+#   split_arr: Ptr[U16] (len 256)  -> norm[s] << nb_hi
+#   state_tbl: Ptr[U16] (len 2048) -> next encoder state [2048..4095]
+@[nogc]
+def build_tans_tables(
+    norm: Ptr[U16],
+    dec_tbl: Ptr[U32],
+    sym_start: Ptr[I32],
+    nb_hi_arr: Ptr[U8],
+    split_arr: Ptr[U16],
+    state_tbl: Ptr[U16],
+    need_enc: Bool
+  ) -> Void
+  sym_spread = StaticArray[U8, 2048].zero()
+
+  next_occ = StaticArray[U32, 256].zero()
+  cumul: I32 = 0
+  step: Usize = (tans_size >> 1) + (tans_size >> 3) + 3
+  pos: Usize = 0
+
+  s: Usize = 0
+  while s < 256
+    cnt = norm[s].to_usize
+    if cnt > 0
+      next_occ[s] = cnt.to_u32
+      if need_enc
+        sym_start[s] = cumul - cnt.to_i32
+        cumul += cnt.to_i32
+        k = floor_log2_u32(cnt.to_u32)
+        nb_hi = (tans_log - k).to_u8
+        nb_hi_arr[s] = nb_hi
+        split_arr[s] = (cnt.to_u32 << nb_hi.to_u32).to_u16
+      end
+      c: Usize = 0
+      while c < cnt
+        sym_spread[pos] = s.to_u8
+        pos = (pos + step) & tans_mask
+        c += 1
+      end
+    end
+    s += 1
+  end
+
+  x: Usize = 0
+  while x < tans_size
+    sb = sym_spread[x]
+    si = sb.to_usize
+    occ = next_occ[si]
+    next_occ[si] = occ + 1
+
+    nb = tans_log - floor_log2_u32(occ)
+    if need_enc
+      slot = (sym_start[si] + occ.to_i32).to_usize
+      state_tbl[slot] = (tans_size + x).to_u16
+    else
+      dec_tbl[x] = pack_dec_entry(sb, nb.to_u8, occ.to_u16)
+    end
+    x += 1
+  end
+end
+
+# Serialize normalized counts compactly:
+#   Write count[0..255] using var-byte + zero-run skipping:
+#   - 0..127 -> single byte (val | 0x80) if zero-run? Wait simple & rock-solid:
+#     byte < 128: if 0 -> next byte is (run_len - 1) of zeros (1..256 zeros)!
+#                 if 1..127 -> direct norm value!
+#     if >= 128 -> two bytes: (0x80 | (norm >> 8)), (norm & 0xFF)
+#   Wait: let's encode cleanly with 100% unambiguous tag byte:
+#     0x00..0x7F => literal norm value 1..127 (value 0 uses run tag!)
+#       Wait simpler:
+#         tag 0xFF + len_minus_1 (U8) => run of (len_minus_1 + 1) zeros
+#         tag < 0x80 => literal count 1..127 (0x01..0x7F)
+#         tag >= 0x80 and != 0xFF => two-byte count ((tag & 0x7F) << 8) | next_byte (128..32511)
+#       Max value in norm is 2047 (high = 7 -> tag = 0x87 != 0xFF)! Completely collision-free!
+@[nogc]
+def write_norm_header(norm: Ptr[U16], dst: Ptr[U8], dst_cap: Usize) -> I64
+  op: Usize = 0
+  i: Usize = 0
+  while i < 256
+    if norm[i] == 0
+      zrun: Usize = 0
+      while i + zrun < 256 and norm[i + zrun] == 0 and zrun < 256
+        zrun += 1
+      end
+      if op + 2 > dst_cap
+        return -1
+      end
+      dst[op] = 0xFF.to_u8
+      dst[op + 1] = (zrun - 1).to_u8
+      op += 2
+      i += zrun
+    elsif norm[i] < 128
+      if op + 1 > dst_cap
+        return -1
+      end
+      dst[op] = norm[i].to_u8
+      op += 1
+      i += 1
+    else
+      if op + 2 > dst_cap
+        return -1
+      end
+      v = norm[i].to_u32
+      dst[op] = (0x80 | ((v >> 8) & 0x3F)).to_u8
+      dst[op + 1] = (v & 0xFF).to_u8
+      op += 2
+      i += 1
+    end
+  end
+  op.to_i64
+end
+
+# Reads normalized counts; returns bytes consumed from src, or -1 on malformed input.
+@[nogc]
+def read_norm_header(src: Ptr[U8], src_len: Usize, norm: Ptr[U16]) -> I64
+  ip: Usize = 0
+  i: Usize = 0
+  total_sum: U32 = 0
+  while i < 256
+    if ip >= src_len
+      return -1
+    end
+    t = src[ip]
+    ip += 1
+    if t == 0xFF.to_u8
+      if ip >= src_len
+        return -1
+      end
+      zrun = src[ip].to_usize + 1
+      ip += 1
+      if i + zrun > 256
+        return -1
+      end
+      z: Usize = 0
+      while z < zrun
+        norm[i + z] = 0
+        z += 1
+      end
+      i += zrun
+    elsif t < 128
+      if t == 0
+        return -1
+      end
+      norm[i] = t.to_u16
+      total_sum += t.to_u32
+      i += 1
+    else
+      if ip >= src_len
+        return -1
+      end
+      lo = src[ip].to_u32
+      ip += 1
+      val = ((t.to_u32 & 0x3F) << 8) | lo
+      if val == 0 or val >= 2048
+        return -1
+      end
+      norm[i] = val.to_u16
+      total_sum += val
+      i += 1
+    end
+  end
+  if total_sum != 2048
+    return -1
+  end
+  ip.to_i64
+end
+
+# Compress src[0..n) using 4-way interleaved tANS.
+# Returns compressed length written into dst[0..dst_cap), or -1 if dst_cap too small
+# or output doesn't fit cleanly.
+@[nogc]
+def tans_compress(src: Ptr[U8], n: Usize, dst: Ptr[U8], dst_cap: Usize) -> I64
+  if n == 0
+    if dst_cap < 1
+      return -1
+    end
+    dst[0] = 0x00.to_u8
+    return 1
+  end
+
+  freqs = StaticArray[U32, 256].zero()
+  i: Usize = 0
+  while i < n
+    si = src[i].to_usize
+    freqs[si] = freqs[si] + 1
+    i += 1
+  end
+
+  norm = StaticArray[U16, 256].zero()
+  distinct = normalize_freqs(&freqs[0], n, &norm[0])
+  if distinct == 1
+    if dst_cap < 2
+      return -1
+    end
+    dst[0] = 0x01.to_u8
+    dst[1] = src[0]
+    return 2
+  end
+
+  dec_dummy: U32 = 0
+  sym_start = StaticArray[I32, 256].zero()
+  nb_hi_arr = StaticArray[U8, 256].zero()
+  split_arr = StaticArray[U16, 256].zero()
+  state_tbl = StaticArray[U16, 2048].zero()
+
+  build_tans_tables(&norm[0], &dec_dummy, &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_tbl[0], true)
+
+  if dst_cap < 10
+    return -1
+  end
+  dst[0] = 0x02.to_u8
+  op: Usize = 1
+
+  hdr_len = write_norm_header(&norm[0], dst.offset(op.to_isize), dst_cap - op)
+  if hdr_len < 0
+    return -1
+  end
+  op += hdr_len.to_usize
+
+  # Reserve 9 bytes for final 4x U16 states (8B) + last_bits (1B)
+  if op + 9 > dst_cap
+    return -1
+  end
+  state_off = op
+  op += 9
+
+  max_fwd = n + 32
+  if max_fwd < 64
+    max_fwd = 64
+  end
+  fwd_sl = Heap.alloc_slice[U8](max_fwd)
+  defer Heap.free_slice(fwd_sl)
+  fwd = fwd_sl.ptr
+
+  s0: U32 = tans_size.to_u32
+  s1: U32 = tans_size.to_u32
+  s2: U32 = tans_size.to_u32
+  s3: U32 = tans_size.to_u32
+
+  acc: U64 = 0
+  nbits: U32 = 0
+  flen: Usize = 0
+  total_bits: Usize = 0
+
+  idx: Usize = n
+  while idx > 0
+    idx -= 1
+    sym = src[idx].to_usize
+    nb_hi = nb_hi_arr[sym].to_u32
+    split = split_arr[sym].to_u32
+    sbase = sym_start[sym]
+    lane = idx & 3
+
+    cur_s: U32 = s0
+    if lane == 1
+      cur_s = s1
+    elsif lane == 2
+      cur_s = s2
+    elsif lane == 3
+      cur_s = s3
+    end
+
+    nb = nb_hi - 1
+    if cur_s >= split
+      nb = nb_hi
+    end
+    occ = (cur_s >> nb).to_i32
+    low_bits = (cur_s & ((1.to_u32 << nb) - 1)).to_u64
+    next_s = state_tbl[(sbase + occ).to_usize].to_u32
+
+    if lane == 0
+      s0 = next_s
+    elsif lane == 1
+      s1 = next_s
+    elsif lane == 2
+      s2 = next_s
+    else
+      s3 = next_s
+    end
+
+    if nb > 0
+      acc = acc | (low_bits << nbits)
+      nbits += nb
+      total_bits += nb.to_usize
+      while nbits >= 8
+        if flen >= max_fwd
+          return -1
+        end
+        fwd[flen] = (acc & 0xFF).to_u8
+        flen += 1
+        acc = acc >> 8
+        nbits -= 8
+      end
+    end
+  end
+
+  last_bits: U8 = 0
+  if total_bits > 0
+    if nbits > 0
+      if flen >= max_fwd
+        return -1
+      end
+      fwd[flen] = (acc & 0xFF).to_u8
+      flen += 1
+      last_bits = nbits.to_u8
+    else
+      last_bits = 8
+    end
+  end
+
+  # Store final states + last_bits
+  dst[state_off] = (s0 & 0xFF).to_u8
+  dst[state_off + 1] = ((s0 >> 8) & 0xFF).to_u8
+  dst[state_off + 2] = (s1 & 0xFF).to_u8
+  dst[state_off + 3] = ((s1 >> 8) & 0xFF).to_u8
+  dst[state_off + 4] = (s2 & 0xFF).to_u8
+  dst[state_off + 5] = ((s2 >> 8) & 0xFF).to_u8
+  dst[state_off + 6] = (s3 & 0xFF).to_u8
+  dst[state_off + 7] = ((s3 >> 8) & 0xFF).to_u8
+  dst[state_off + 8] = last_bits
+
+  if op + flen > dst_cap
+    return -1
+  end
+
+  # Reverse fwd bytes into dst so decoder reads monotonically forward!
+  k: Usize = 0
+  while k < flen
+    dst[op + k] = fwd[flen - 1 - k]
+    k += 1
+  end
+
+  (op + flen).to_i64
+end
+
+# Decompress 4-way interleaved tANS stream into dst[0..orig_len).
+# Returns 0 on success, -1 on corrupted/truncated input.
+@[nogc]
+def tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usize) -> I32
+  if src_len < 1
+    return -1
+  end
+  mode = src[0]
+  if mode == 0x00.to_u8
+    if orig_len == 0 and src_len == 1
+      return 0
+    end
+    return -1
+  end
+  if mode == 0x01.to_u8
+    if src_len < 2
+      return -1
+    end
+    if orig_len > 0
+      _ = t_memset(dst, src[1].to_i32, orig_len)
+    end
+    return 0
+  end
+  if mode != 0x02.to_u8
+    return -1
+  end
+
+  norm = StaticArray[U16, 256].zero()
+  ip: Usize = 1
+  hdr_used = read_norm_header(src.offset(ip.to_isize), src_len - ip, &norm[0])
+  if hdr_used < 0
+    return -1
+  end
+  ip += hdr_used.to_usize
+
+  if ip + 9 > src_len
+    return -1
+  end
+
+  s0 = src[ip].to_u32 | (src[ip + 1].to_u32 << 8)
+  s1 = src[ip + 2].to_u32 | (src[ip + 3].to_u32 << 8)
+  s2 = src[ip + 4].to_u32 | (src[ip + 5].to_u32 << 8)
+  s3 = src[ip + 6].to_u32 | (src[ip + 7].to_u32 << 8)
+  last_bits = src[ip + 8].to_u32
+  ip += 9
+
+  ts_u32 = tans_size.to_u32
+  if s0 < ts_u32 or s0 >= 4096 or s1 < ts_u32 or s1 >= 4096 or s2 < ts_u32 or s2 >= 4096 or s3 < ts_u32 or s3 >= 4096
+    return -1
+  end
+  if last_bits > 8
+    return -1
+  end
+
+  dec_tbl = StaticArray[U32, 2048].zero()
+  sym_start = StaticArray[I32, 256].zero()
+  nb_hi_arr = StaticArray[U8, 256].zero()
+  split_arr = StaticArray[U16, 256].zero()
+  state_dummy: U16 = 0
+
+  build_tans_tables(&norm[0], &dec_tbl[0], &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_dummy, false)
+
+  bit_buf: U64 = 0
+  bit_cnt: U32 = 0
+  if last_bits > 0
+    if ip >= src_len
+      return -1
+    end
+    mask_init = (1.to_u64 << last_bits) - 1
+    bit_buf = src[ip].to_u64 & mask_init
+    bit_cnt = last_bits
+    ip += 1
+  end
+
+  # Tight 4-way unrolled inner loop (decodes 4 symbols per iteration without mid-group refills)
+  i: Usize = 0
+  while i + 4 <= orig_len
+    if bit_cnt < 44
+      if bit_cnt <= 31 and ip + 4 <= src_len
+        b0 = src[ip].to_u64
+        b1 = src[ip + 1].to_u64
+        b2 = src[ip + 2].to_u64
+        b3 = src[ip + 3].to_u64
+        bit_buf = (bit_buf << 32) | (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        bit_cnt += 32
+        ip += 4
+      end
+      while bit_cnt <= 55 and ip < src_len
+        bit_buf = (bit_buf << 8) | src[ip].to_u64
+        bit_cnt += 8
+        ip += 1
+      end
+      if bit_cnt < 44
+        break
+      end
+    end
+
+    e0 = dec_tbl[(s0 - ts_u32).to_usize]
+    dst[i] = (e0 & 0xFF).to_u8
+    nb0 = (e0 >> 8) & 0xFF
+    bit_cnt -= nb0
+    lo0 = ((bit_buf >> bit_cnt) & ((1.to_u64 << nb0) - 1)).to_u32
+    s0 = ((e0 >> 16) << nb0) + lo0
+
+    e1 = dec_tbl[(s1 - ts_u32).to_usize]
+    dst[i + 1] = (e1 & 0xFF).to_u8
+    nb1 = (e1 >> 8) & 0xFF
+    bit_cnt -= nb1
+    lo1 = ((bit_buf >> bit_cnt) & ((1.to_u64 << nb1) - 1)).to_u32
+    s1 = ((e1 >> 16) << nb1) + lo1
+
+    e2 = dec_tbl[(s2 - ts_u32).to_usize]
+    dst[i + 2] = (e2 & 0xFF).to_u8
+    nb2 = (e2 >> 8) & 0xFF
+    bit_cnt -= nb2
+    lo2 = ((bit_buf >> bit_cnt) & ((1.to_u64 << nb2) - 1)).to_u32
+    s2 = ((e2 >> 16) << nb2) + lo2
+
+    e3 = dec_tbl[(s3 - ts_u32).to_usize]
+    dst[i + 3] = (e3 & 0xFF).to_u8
+    nb3 = (e3 >> 8) & 0xFF
+    bit_cnt -= nb3
+    lo3 = ((bit_buf >> bit_cnt) & ((1.to_u64 << nb3) - 1)).to_u32
+    s3 = ((e3 >> 16) << nb3) + lo3
+
+    i += 4
+  end
+
+  while i < orig_len
+    while bit_cnt <= 55 and ip < src_len
+      bit_buf = (bit_buf << 8) | src[ip].to_u64
+      bit_cnt += 8
+      ip += 1
+    end
+    lane = i & 3
+    cur_s = s0
+    if lane == 1
+      cur_s = s1
+    elsif lane == 2
+      cur_s = s2
+    elsif lane == 3
+      cur_s = s3
+    end
+    ex = dec_tbl[(cur_s - ts_u32).to_usize]
+    dst[i] = (ex & 0xFF).to_u8
+    nbx = (ex >> 8) & 0xFF
+    if bit_cnt < nbx
+      return -1
+    end
+    bit_cnt -= nbx
+    lox = ((bit_buf >> bit_cnt) & ((1.to_u64 << nbx) - 1)).to_u32
+    ns = ((ex >> 16) << nbx) + lox
+    if lane == 0
+      s0 = ns
+    elsif lane == 1
+      s1 = ns
+    elsif lane == 2
+      s2 = ns
+    else
+      s3 = ns
+    end
+    i += 1
+  end
+
+  0
+end

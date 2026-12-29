@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-and-win64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          if apt-cache show llvm-20-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-20-dev"
+          elif apt-cache show llvm-19-dev >/dev/null 2>&1; then
+            LLVM_PKG="llvm-19-dev"
+          else
+            LLVM_PKG="llvm-dev"
+          fi
+          sudo apt-get install -y gcc mingw-w64 "$LLVM_PKG"
+
+      - name: Bootstrap H compiler and Windows x64 runtime
+        run: |
+          git clone --depth 1 https://github.com/hlangdev/h-lang.git ../h-lang
+          make -C ../h-lang bootstrap
+          mkdir -p ../h-lang/build-win/lib
+          HLC=../h-lang/build/bin/hlc
+          TGT=x86_64-pc-windows-gnu
+          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_gc.hln -o ../h-lang/build-win/lib/hl_gc.obj
+          "$HLC" -c --target "$TGT" ../h-lang/runtime/hl_runtime.hln -o ../h-lang/build-win/lib/hl_runtime_core.obj
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_os_win32.c -o ../h-lang/build-win/lib/hl_os_win32.obj
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_tls.c -o ../h-lang/build-win/lib/hl_tls_win32.obj
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -I../h-lang/runtime -c ../h-lang/runtime/hl_ffi.c -o ../h-lang/build-win/lib/hl_ffi_win32.obj
+          x86_64-w64-mingw32-ar rcs ../h-lang/build-win/lib/libhl_runtime_win.a \
+            ../h-lang/build-win/lib/hl_gc.obj \
+            ../h-lang/build-win/lib/hl_runtime_core.obj \
+            ../h-lang/build-win/lib/hl_os_win32.obj \
+            ../h-lang/build-win/lib/hl_tls_win32.obj \
+            ../h-lang/build-win/lib/hl_ffi_win32.obj
+
+      - name: Check, test, and build Linux and Windows binaries
+        run: |
+          make check
+          make test
+          make package
+          ./dist/cinderboot --version
+          make build-windows
+          file dist/cinderboot dist/cinderboot-v0.1.1-win64.exe
