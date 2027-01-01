@@ -33,6 +33,7 @@ make build-windows
 
 ## Pull Request Checklist
 
+- [ ] All commits carry a GitHub-verified commit signature (SSH or GPG).
 - [ ] `make check` and `make test` pass with zero warnings or failures.
 - [ ] `make build-linux` and `make build-windows` (or `make build-windows-obj`) succeed cleanly.
 - [ ] Zero third-party dependencies added.
