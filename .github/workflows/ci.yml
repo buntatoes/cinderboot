@@ -26,7 +26,7 @@ jobs:
 
       - name: Bootstrap H compiler and Windows x64 runtime
         run: |
-          git clone --depth 1 https://github.com/hlangdev/h-lang.git ../h-lang
+          git clone --depth 1 https://github.com/hlangdev/H.git ../h-lang
           make -C ../h-lang bootstrap
           mkdir -p ../h-lang/build-win/lib
           HLC=../h-lang/build/bin/hlc

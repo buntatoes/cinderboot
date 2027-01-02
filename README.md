@@ -3,7 +3,7 @@
 
   # Cinderboot
 
-  Cross-platform bootable USB creator for **Linux and Windows**, written in **[H](https://github.com/hlangdev/h-lang)** (**GNU Lesser General Public License v2.1 (LGPL-2.1)**).
+  Cross-platform bootable USB creator for **Linux and Windows**, written in **[H](https://github.com/hlangdev/H)** (**GNU Lesser General Public License v2.1 (LGPL-2.1)**).
 
   <p>
     <img src="https://img.shields.io/badge/language-H-brightgreen" alt="Written in H" />
@@ -19,7 +19,7 @@
 
 ## Highlights
 
-- **Written in H with Zero Third-Party Packages:** Built with the [H compiler (`h-lang`)](https://github.com/hlangdev/h-lang) plus small C OS syscall shims (`native/cb_os_linux.c`, `native/cb_os_win32.c`). Links only standard OS libraries (`libc`/`libm` on Linux, Win32/UCRT DLLs on Windows), with no Electron, runtime frameworks, `ntfs-3g`, `wimlib`, `7z`, or `mkfs.*` required.
+- **Written in H with Zero Third-Party Packages:** Built with the [H compiler (`h-lang`)](https://github.com/hlangdev/H) plus small C OS syscall shims (`native/cb_os_linux.c`, `native/cb_os_win32.c`). Links only standard OS libraries (`libc`/`libm` on Linux, Win32/UCRT DLLs on Windows), with no Electron, runtime frameworks, `ntfs-3g`, `wimlib`, `7z`, or `mkfs.*` required.
 - **Windows 10/11 & Linux ISOs**: Direct raw streaming for hybrid Linux ISOs / `.img` / `.gz` / `.bz2` / `.zip`, multi-distro Linux UEFI multiboot with themed GRUB2 menus, plus UDF 1.02 reading, lossless >4 GiB `install.wim` → `.swm` splitting for FAT32, and optional `autounattend.xml` tweaks (TPM/Secure Boot/RAM bypass, local account `BypassNRO`, BitLocker off, skip OOBE privacy).
 - **Safe & Resilient**: Strictly filters for removable USB drives, blocks internal/OS disks, recovers automatically from transient USB I/O stalls, escalates privileges only during flashing (`pkexec`/`sudo` on Linux, UAC on Windows), and supports SHA-256 read-back verification.
 - **Desktop UI + CLI in One Binary**: Launch `cinderboot` for the local loopback desktop UI, or use `list`, `inspect`, `flash`, and `verify` from any terminal.
@@ -65,7 +65,7 @@ cinderboot flash --image /path/to/Win11.iso --device /dev/sdX --win-bypass-req -
 
 ## Build from Source
 
-Requires the [H toolchain (`h-lang`)](https://github.com/hlangdev/h-lang) and a C11 compiler (`cc`; plus `x86_64-w64-mingw32-gcc` and the H Windows runtime archive for Windows cross-builds):
+Requires the [H toolchain (`h-lang`)](https://github.com/hlangdev/H) and a C11 compiler (`cc`; plus `x86_64-w64-mingw32-gcc` and the H Windows runtime archive for Windows cross-builds):
 ```bash
 make check
 make test

@@ -10,14 +10,14 @@ Thank you for your interest in contributing to **Cinderboot**! Please read this 
 
 ## Core Project Rules
 
-1. **Zero Third-Party Dependencies**: Build strictly with the [H compiler and standard library (`h-lang`)](https://github.com/hlangdev/h-lang) plus the minimal OS syscall shims under `native/`. Do not add third-party packages, web/Electron runtimes, prebuilt binary blobs, or external CLI tool requirements.
+1. **Zero Third-Party Dependencies**: Build strictly with the [H compiler and standard library (`h-lang`)](https://github.com/hlangdev/H) plus the minimal OS syscall shims under `native/`. Do not add third-party packages, web/Electron runtimes, prebuilt binary blobs, or external CLI tool requirements.
 2. **Linux & Windows Parity**: All changes must remain drive- and mount-agnostic and compile cleanly for both `linux/amd64` and `windows/amd64`.
 3. **Hardware Safety First**: Never weaken removable-USB filtering, OS-disk detection, or destructive-write confirmation guards in `src/device` or `src/flash`.
 4. **Sanitized Submissions**: Never include personal file paths, local usernames, hostnames, drive serial numbers, credentials, or sensitive environment details in commits, tests, logs, or issue reports.
 
 ## Local Development & Verification
 
-Requires the [H toolchain (`h-lang`)](https://github.com/hlangdev/h-lang) and a C11 compiler (`cc`, plus `x86_64-w64-mingw32-gcc` for Windows cross-builds):
+Requires the [H toolchain (`h-lang`)](https://github.com/hlangdev/H) and a C11 compiler (`cc`, plus `x86_64-w64-mingw32-gcc` for Windows cross-builds):
 
 ```bash
 # Hygiene and syntax check
